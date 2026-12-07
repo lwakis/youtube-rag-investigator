@@ -6,8 +6,9 @@ from dataclasses import dataclass
 @dataclass
 class GovernancePolicy:
     """Правила, которые агент не может нарушить."""
-    max_total_calls: int = 6            # Максимум вызовов инструментов за вопрос
-    max_index_video_calls: int = 2      # Максимум попыток индексирования
+
+    max_total_calls: int = 8            # Максимум вызовов инструментов за вопрос
+    max_index_video_calls: int = 3      # Максимум попыток индексирования (топ-3 видео)
     max_search_in_video_calls: int = 3  # Максимум поисков внутри видео
 
 
@@ -18,9 +19,9 @@ def check_budget(state_messages: list, policy: GovernancePolicy) -> tuple[bool, 
     """
     # Считаем вызовы по всей истории: AIMessage хранит запрошенные tool_calls.
     tool_calls = []
-    for m in state_messages:
-        if hasattr(m, "tool_calls") and m.tool_calls:
-            for call in m.tool_calls:
+    for message in state_messages:
+        if hasattr(message, "tool_calls") and message.tool_calls:
+            for call in message.tool_calls:
                 tool_calls.append(call["name"])
 
     total = len(tool_calls)

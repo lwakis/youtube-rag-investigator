@@ -1,0 +1,90 @@
+"""Streamlit-интерфейс чата с RAG-агентом."""
+
+import uuid
+
+import streamlit as st
+from langchain_core.messages import HumanMessage
+
+from youtube_rag.agent.graph import get_app
+
+
+def main():
+    st.set_page_config(
+        page_title="YouTube Исследователь",
+        page_icon="🎥",
+        layout="wide",
+    )
+    st.title("🎥 YouTube-Исследователь (Fine-tuned Qwen3-4B)")
+    st.markdown(
+        "Задайте вопрос, и агент найдет видео, извлечет текст и даст ответ на его основе."
+    )
+
+    # Состояние Streamlit живёт в рамках сессии браузера.
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+    if "thread_id" not in st.session_state:
+        # Уникальный thread_id изолирует историю диалога в SQLite-чекпоинтере.
+        st.session_state.thread_id = str(uuid.uuid4())
+
+    # config связывает граф с конкретным диалогом и ограничивает число шагов.
+    config = {
+        "configurable": {"thread_id": st.session_state.thread_id},
+        "recursion_limit": 30,
+    }
+    graph = get_app()
+
+    # Отрисовка истории сообщений.
+    for message in st.session_state.messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+
+    # Поле ввода.
+    if prompt := st.chat_input("Например: Найди видео про Docker и сделай конспект..."):
+        st.session_state.messages.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
+
+        with st.chat_message("assistant"):
+            # st.status показывает шаги агента в реальном времени.
+            with st.status("Агент работает...", expanded=True) as status:
+                st.write("🔍 Анализирую запрос...")
+
+                for event in graph.stream(
+                    {"messages": [HumanMessage(content=prompt)]},
+                    config,
+                    stream_mode="updates",
+                ):
+                    for node_name, state_update in event.items():
+                        if node_name == "agent":
+                            last_message = state_update["messages"][-1]
+                            calls = getattr(last_message, "tool_calls", None)
+                            if calls:
+                                tool_name = calls[0]["name"]
+                                args = calls[0]["args"]
+                                st.write(f"🔧 Вызываю `{tool_name}` с аргументами `{args}`")
+                        elif node_name == "tools":
+                            # Показываем начало ответа инструмента, чтобы не раздувать UI.
+                            message = state_update["messages"][0]
+                            content_preview = str(message.content)[:150].replace("\n", " ")
+                            st.write(f"📥 Получено: *{content_preview}...*")
+
+                # Финальное сообщение уже обработано графом (включая JSON-валидацию).
+                final_state = graph.get_state(config)
+                final_message = final_state.values["messages"][-1]
+                final_answer = final_message.content
+
+                status.update(label="Готово!", state="complete", expanded=False)
+
+            st.markdown(final_answer)
+
+        st.session_state.messages.append({"role": "assistant", "content": final_answer})
+
+    # Кнопка сброса создаёт новый thread_id, то есть новый диалог.
+    if st.sidebar.button("Очистить историю"):
+        st.session_state.messages = []
+        st.session_state.thread_id = str(uuid.uuid4())
+        st.rerun()
+
+
+if __name__ == "__main__":
+    main()

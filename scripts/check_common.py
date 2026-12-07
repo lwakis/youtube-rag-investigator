@@ -1,9 +1,13 @@
-"""Сквозная проверка компонентов RAG: LLM, поиск, индексация и поиск по видео."""
+"""Сквозная проверка компонентов RAG: LLM, поиск, индексация и поиск по видео.
+
+Запуск из корня проекта: ``uv run python -m scripts.check_common``.
+"""
 
 import re
 import time
 
-from common import make_llm, search_videos, index_video, search_in_video
+from youtube_rag.agent.llm import make_llm
+from youtube_rag.rag.tools import index_video, search_in_video, search_videos
 
 
 def main():
@@ -12,13 +16,13 @@ def main():
     print("=" * 60)
 
     try:
-        t = time.time()
+        start_time = time.time()
         llm = make_llm()
         response = llm.invoke("Скажи одно слово: привет")
-        print(f"[✅] Модель ответила за {time.time() - t:.1f} сек")
+        print(f"[✅] Модель ответила за {time.time() - start_time:.1f} сек")
         print(f"     Ответ: {response.content[:100]!r}")
-    except Exception as e:
-        print(f"[❌] Ошибка связи с LM Studio: {e}")
+    except Exception as error:
+        print(f"[❌] Ошибка связи с LM Studio: {error}")
         print("     Проверьте, что локальный сервер запущен и имя модели в .env верное.")
         return
 
@@ -40,23 +44,25 @@ def main():
     print(f"ТЕСТ 3: index_video({video_id})")
     print("=" * 60)
 
-    t = time.time()
+    start_time = time.time()
     index_result = index_video.invoke({"video_id": video_id})
     print(f"Результат: {index_result}")
-    print(f"Время: {time.time() - t:.1f} сек")
+    print(f"Время: {time.time() - start_time:.1f} сек")
 
     print("\n" + "=" * 60)
     print(f"ТЕСТ 4: search_in_video({video_id}, 'Что такое LangGraph?')")
     print("=" * 60)
 
-    t = time.time()
-    search_result = search_in_video.invoke({
-        "video_id": video_id,
-        "query": "Что такое LangGraph и зачем он нужен?"
-    })
+    start_time = time.time()
+    search_result = search_in_video.invoke(
+        {
+            "video_id": video_id,
+            "query": "Что такое LangGraph и зачем он нужен?",
+        }
+    )
     print(f"Найдено фрагментов: {len(search_result)} символов")
     print(f"Первые 500 символов:\n{search_result[:500]}...")
-    print(f"Время: {time.time() - t:.1f} сек")
+    print(f"Время: {time.time() - start_time:.1f} сек")
 
     print("\n" + "=" * 60)
     print("ИТОГ")

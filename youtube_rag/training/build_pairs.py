@@ -5,18 +5,18 @@
 """
 
 import json
-from pathlib import Path
 
-DATASET_DIR = Path("dataset")
+from youtube_rag.config import DATASET_DIR
+
 RAW_PATH = DATASET_DIR / "trajectories_raw.jsonl"
 OUT_PATH = DATASET_DIR / "dpo_pairs.jsonl"
 
 
 def extract_final_answer(trajectory: list[dict]) -> str:
     """Возвращает последний текстовый ответ ассистента без tool_calls."""
-    for msg in reversed(trajectory):
-        if msg["role"] == "ai" and not msg.get("tool_calls") and msg.get("content"):
-            return msg["content"].strip()
+    for message in reversed(trajectory):
+        if message["role"] == "ai" and not message.get("tool_calls") and message.get("content"):
+            return message["content"].strip()
     return ""
 
 
@@ -25,25 +25,33 @@ def main():
         print(f"Файл {RAW_PATH} не найден.")
         return
 
-    raw_records = [json.loads(l) for l in RAW_PATH.read_text(encoding="utf-8").splitlines() if l.strip()]
+    raw_records = [
+        json.loads(line)
+        for line in RAW_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     by_prompt = {}
 
     # Группируем роллауты по промпту: валидные станут chosen, остальные — rejected.
-    for r in raw_records:
-        pid = r["id"]
-        if pid not in by_prompt:
-            by_prompt[pid] = {"prompt": r["prompt"], "valids": [], "invalids": []}
-        if r["valid"]:
-            by_prompt[pid]["valids"].append(extract_final_answer(r["trajectory"]))
+    for record in raw_records:
+        prompt_id = record["id"]
+        if prompt_id not in by_prompt:
+            by_prompt[prompt_id] = {
+                "prompt": record["prompt"],
+                "valids": [],
+                "invalids": [],
+            }
+        if record["valid"]:
+            by_prompt[prompt_id]["valids"].append(extract_final_answer(record["trajectory"]))
         else:
-            by_prompt[pid]["invalids"].append(extract_final_answer(r["trajectory"]))
+            by_prompt[prompt_id]["invalids"].append(extract_final_answer(record["trajectory"]))
 
     pairs = []
 
-    for pid, data in by_prompt.items():
+    for data in by_prompt.values():
         prompt = data["prompt"]
-        valids = [v for v in data["valids"] if v]
-        invalids = [v for v in data["invalids"] if v]
+        valids = [value for value in data["valids"] if value]
+        invalids = [value for value in data["invalids"] if value]
 
         # Без валидного ответа обучающая пара невозможна.
         if not valids:
@@ -56,7 +64,7 @@ def main():
             rejected = invalids[0]
         else:
             # Обрезанный до первого предложения ответ учит модель не обрывать мысль.
-            sentences = chosen.split('. ')
+            sentences = chosen.split(". ")
             if len(sentences) > 1:
                 rejected = sentences[0] + "."
             else:
@@ -66,9 +74,10 @@ def main():
         if chosen and rejected and chosen != rejected:
             pairs.append({"prompt": prompt, "chosen": chosen, "rejected": rejected})
 
-    with open(OUT_PATH, "w", encoding="utf-8") as f:
-        for p in pairs:
-            f.write(json.dumps(p, ensure_ascii=False) + "\n")
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(OUT_PATH, "w", encoding="utf-8") as output_file:
+        for pair in pairs:
+            output_file.write(json.dumps(pair, ensure_ascii=False) + "\n")
 
     print(f"[+] Готово! Создано {len(pairs)} пар для DPO.")
     print(f"Файл: {OUT_PATH}")

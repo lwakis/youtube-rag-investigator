@@ -1,0 +1,230 @@
+"""Рантайм-граф LangGraph: маршрутизация между LLM и RAG-инструментами.
+
+Граф детерминированно проводит модель через пайплайн
+`search_videos → index_video → search_in_video → финальный ответ`
+и страхует слабые модели от преждевременных ответов.
+"""
+
+import re
+import sqlite3
+from functools import lru_cache
+from typing import Annotated, TypedDict
+
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+)
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode
+
+from youtube_rag.agent.debug import print_state_snapshot
+from youtube_rag.agent.governance import GovernancePolicy, check_budget
+from youtube_rag.agent.guards import (
+    extract_indexed_video_id,
+    first_user_content,
+    has_tool_call,
+    has_tool_call_after,
+    last_tool_failed,
+    make_tool_call_message,
+    next_unindexed_video_id,
+)
+from youtube_rag.agent.llm import make_llm
+from youtube_rag.agent.prompts import (
+    FINAL_FORMAT_PROMPT,
+    SYSTEM_PROMPT,
+    governance_warning,
+)
+from youtube_rag.agent.schemas import FinalAnswer
+from youtube_rag.config import CHECKPOINT_DB
+from youtube_rag.rag.tools import TOOLS
+
+
+class AgentState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+
+
+# Лимиты вызовов инструментов; при необходимости выносятся в конфиг.
+POLICY = GovernancePolicy()
+
+MAX_HISTORY = 12
+
+
+@lru_cache(maxsize=1)
+def get_llm():
+    """Возвращает LLM, привязанную к инструментам агента."""
+    return make_llm(temperature=0).bind_tools(TOOLS)
+
+
+@lru_cache(maxsize=1)
+def get_checkpointer() -> SqliteSaver:
+    """Открывает SQLite-чекпоинтер один раз на процесс."""
+    connection = sqlite3.connect(CHECKPOINT_DB, check_same_thread=False)
+    return SqliteSaver(connection)
+
+
+def agent_node(state: AgentState):
+    """Один шаг «решение LLM → вызов инструмента или финальный ответ»."""
+    llm = get_llm()
+
+    # Системный промпт добавляется заново на каждом шаге, поэтому старые
+    # системные сообщения из истории отфильтровываются.
+    system_message = SystemMessage(content=SYSTEM_PROMPT)
+    history = [message for message in state["messages"] if not isinstance(message, SystemMessage)]
+
+    # Ограничиваем историю, чтобы не переполнять контекст.
+    if len(history) > MAX_HISTORY:
+        print(f"   [CONTEXT] Обрезаем историю с {len(history)} до {MAX_HISTORY} сообщений.")
+        history = history[-MAX_HISTORY:]
+
+    messages = [system_message] + history
+
+    # --- ПРОВЕРКА БЮДЖЕТА (Governance) ---
+    can_call, reason = check_budget(state["messages"], POLICY)
+
+    if not can_call:
+        print(f"   [GOVERNANCE] 🛑 Блокировка: {reason}")
+        # Бюджет исчерпан — просим финальный ответ по уже собранным данным.
+        final_prompt = HumanMessage(content=governance_warning(reason))
+        response = llm.invoke(messages + [final_prompt])
+
+        # Если модель всё равно просит инструмент, отсекаем вызов.
+        if getattr(response, "tool_calls", None):
+            response = AIMessage(
+                content="Я исчерпал лимит вызовов инструментов. "
+                "Вот финальный ответ на основе уже собранной информации."
+            )
+        return {"messages": [response]}
+
+    response = llm.invoke(messages)
+    calls = getattr(response, "tool_calls", None) or []
+
+    # --- GUARD: строго последовательный пайплайн ---
+    # Модель может попросить несколько инструментов сразу; выполняем только
+    # первый, иначе один шаг индексирует несколько видео и съедает бюджет.
+    if len(calls) > 1:
+        print(f"   [GUARD] Модель запросила {len(calls)} инструментов, оставляем первый.")
+        response = AIMessage(content=response.content or "", tool_calls=[calls[0]])
+
+    if not calls:
+        has_search = has_tool_call(state["messages"], "search_videos")
+        has_index = has_tool_call(state["messages"], "index_video")
+        has_search_in = has_tool_call_after(
+            state["messages"], "search_in_video", "index_video"
+        )
+
+        # ШАГ 0: модель пытается ответить, вообще не начав поиск.
+        if not has_search:
+            print("   [GUARD] Модель не начала поиск. Заставляем search_videos.")
+            response = make_tool_call_message(
+                name="search_videos",
+                args={"query": first_user_content(state["messages"])},
+                call_id="forced_search_001",
+                content="Начинаю поиск.",
+            )
+
+        # ШАГ 1: берём следующее видео, которое ещё не пытались индексировать.
+        # Если предыдущая индексация упала (нет субтитров, капча), пробуем
+        # следующее из результатов поиска, а не отвечаем по первому.
+        elif not has_index or last_tool_failed(state["messages"], "index_video"):
+            video_id = next_unindexed_video_id(state["messages"])
+            if video_id:
+                print(f"   [GUARD] Индексируем видео {video_id}.")
+                response = make_tool_call_message(
+                    name="index_video",
+                    args={"video_id": video_id},
+                    call_id="forced_index_001",
+                    content="Принудительно индексируем найденное видео.",
+                )
+            else:
+                response = AIMessage(
+                    content="Не удалось получить транскрипт ни одного из найденных видео."
+                )
+
+        # ШАГ 2: видео проиндексировано, но поиск по фрагментам не выполнялся.
+        elif not has_search_in:
+            print("   [GUARD] Нет поиска по фрагментам. Заставляем search_in_video.")
+            video_id = extract_indexed_video_id(state["messages"])
+            if video_id:
+                response = make_tool_call_message(
+                    name="search_in_video",
+                    args={
+                        "video_id": video_id,
+                        "query": first_user_content(state["messages"]),
+                    },
+                    call_id="forced_search_in_001",
+                    content="Ищу внутри видео.",
+                )
+
+        # --- PYDANTIC ВАЛИДАЦИЯ ---
+        # Все инструменты отработали. Ответ должен соответствовать схеме
+        # FinalAnswer: summary + sources.
+        else:
+            print("   [PYDANTIC] Модель готова ответить. Запрашиваем валидный JSON.")
+            format_prompt = HumanMessage(content=FINAL_FORMAT_PROMPT)
+
+            # Отдельный вызов нужен, чтобы получить именно JSON-ответ.
+            json_response = llm.invoke(messages + [format_prompt])
+
+            try:
+                content = str(json_response.content).strip()
+                # Убираем markdown-обёртку ```json ... ```, если модель её добавила.
+                content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE)
+                content = re.sub(r"\s*```$", "", content)
+                content = content.strip()
+
+                parsed = FinalAnswer.model_validate_json(content)
+
+                # Приводим ответ к виду, который ожидает Streamlit.
+                final_text = (
+                    f"**Конспект:**\n{parsed.summary}\n\n"
+                    f"**Источники:** {', '.join(parsed.sources)}"
+                )
+                response = AIMessage(content=final_text)
+                print("   [PYDANTIC] ✅ Валидация пройдена!")
+
+            except Exception as error:
+                print(f"   [PYDANTIC] ❌ Ошибка валидации: {error}")
+                # Одна повторная попытка с текстом ошибки в промпте.
+                error_message = (
+                    f"Твой JSON не прошел валидацию. Ошибка: {error}. "
+                    "Пожалуйста, выдай ТОЛЬКО валидный JSON без лишнего текста."
+                )
+                retry_response = llm.invoke(messages + [HumanMessage(content=error_message)])
+                response = AIMessage(content=retry_response.content)
+
+    return {"messages": [response]}
+
+
+def router(state: AgentState):
+    """Направляет шаг в ToolNode, если модель запросила инструмент, иначе завершает граф."""
+    last_message = state["messages"][-1]
+    if getattr(last_message, "tool_calls", None):
+        return "tools"
+    return END
+
+
+@lru_cache(maxsize=1)
+def get_app():
+    """Собирает и компилирует граф агента."""
+    workflow = StateGraph(AgentState)
+    workflow.add_node("agent", agent_node)
+    workflow.add_node("tools", ToolNode(TOOLS))
+    workflow.add_edge(START, "agent")
+    workflow.add_conditional_edges("agent", router, {"tools": "tools", END: END})
+    workflow.add_edge("tools", "agent")
+    return workflow.compile(checkpointer=get_checkpointer())
+
+
+__all__ = [
+    "AgentState",
+    "agent_node",
+    "get_app",
+    "get_checkpointer",
+    "get_llm",
+    "print_state_snapshot",
+    "router",
+]

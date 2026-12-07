@@ -32,8 +32,9 @@ RAG-агент, который отвечает на вопросы **тольк
  финальный ответ на русском по найденным фрагментам
 ```
 
-Финальный ответ проходит Pydantic-валидацию (`schemas.py`): модель обязана вернуть JSON
-с полями `summary` и `sources`. Это упрощает вывод в UI и не даёт агенту «забыть» источники.
+Финальный ответ проходит Pydantic-валидацию (`youtube_rag/agent/schemas.py`): модель
+обязана вернуть JSON с полями `summary` и `sources`. Это упрощает вывод в UI и не даёт
+агенту «забыть» источники.
 
 ### Инструменты агента
 
@@ -45,37 +46,77 @@ RAG-агент, который отвечает на вопросы **тольк
 
 ### Защиты (guards) и governance
 
-В `final_agent.py` и `collect_dataset.py` есть принудительный RAG-пайплайн: если модель
-пытается пропустить шаг или сразу выдать ответ, граф сам подставляет нужный вызов
-инструмента. Это делает поведение агента детерминированным даже на слабых моделях.
+В `youtube_rag/agent/graph.py` и `youtube_rag/training/collect.py` есть принудительный
+RAG-пайплайн: если модель пытается пропустить шаг или сразу выдать ответ, граф сам
+подставляет нужный вызов инструмента. Общие helpers вынесены в
+`youtube_rag/agent/guards.py`. Это делает поведение агента детерминированным даже на
+слабых моделях.
 
-`governance.py` ограничивает число вызовов инструментов за один вопрос (всего, индексаций и
-поисков внутри видео). При исчерпании бюджета агент обязан дать финальный ответ по уже
-собранной информации.
+`youtube_rag/agent/governance.py` ограничивает число вызовов инструментов за один вопрос
+(всего 8, до 3 индексаций и до 3 поисков внутри видео). При исчерпании бюджета агент обязан
+дать финальный ответ по уже собранной информации.
+
+Инструменты вызываются по одному за шаг, но сами шаги повторяются: для вопроса-сравнения
+агент может последовательно проиндексировать и проверить несколько видео. Если у очередного
+видео нет субтитров, граф пробует следующий результат поиска, а не отвечает по первому.
 
 ## Структура проекта
 
-| Файл | Описание |
+```text
+youtube_rag/
+├── config.py              # модели, провайдер LLM и пути
+├── agent/
+│   ├── graph.py           # граф LangGraph и Pydantic-валидация
+│   ├── llm.py             # фабрика OpenAI-совместимого клиента
+│   ├── prompts.py         # системные промпты и формат финального ответа
+│   ├── guards.py          # принудительный RAG-пайплайн
+│   ├── governance.py      # лимиты вызовов инструментов
+│   ├── schemas.py         # контракт финального ответа
+│   └── debug.py           # снимок состояния графа
+├── rag/
+│   ├── embeddings.py      # ленивая загрузка Bi-Encoder
+│   ├── store.py           # ленивая инициализация ChromaDB
+│   ├── reranker.py        # ленивая загрузка Cross-Encoder
+│   └── tools.py           # search_videos, index_video, search_in_video
+├── training/
+│   ├── collect.py         # сбор траекторий
+│   ├── build_pairs.py     # построение DPO-пар
+│   ├── dpo.py             # DPO-обучение LoRA
+│   ├── export_gguf.py     # экспорт в GGUF
+│   └── smoke.py           # проверка обучения в 8 ГБ VRAM
+├── ui/
+│   └── app.py             # Streamlit-интерфейс
+└── utils/
+    └── paths.py           # безопасная работа с путями
+
+scripts/                   # ручные проверки, не собираются pytest
+├── check_common.py
+├── check_trained_model.py
+├── check_transcript.py
+└── compare_transcript_libs.py
+
+tests/                     # быстрые unit-тесты без сети и GPU
+├── test_build_pairs.py
+├── test_config.py
+├── test_cookies.py
+├── test_governance.py
+├── test_schemas.py
+├── test_paths.py
+└── test_guards.py
+
+data/prompts.jsonl         # 105 промптов для сбора датасета
+app_web.py                 # точка входа Streamlit
+```
+
+| Компонент | Описание |
 |---|---|
-| `config.py` | Модели, провайдер LLM и пути (переопределяются через `.env`) |
-| `.env.example` | Пример локальной конфигурации |
-| `common.py` | Embedding-модель, ChromaDB, инструменты агента, фабрика LLM |
-| `encoder_analyst.py` | Cross-Encoder для переранжирования фрагментов |
-| `final_agent.py` | Граф LangGraph для рантайма агента |
-| `app_web.py` | Streamlit-интерфейс чата |
-| `governance.py` | Лимиты вызовов инструментов |
-| `schemas.py` | Pydantic-схема финального ответа |
-| `sandbox_path.py` | Безопасная работа с путями внутри проекта |
-| `collect_dataset.py` | Сбор траекторий (rollouts) по `prompts.jsonl` |
-| `build_dpo_pairs.py` | Построение пар `chosen`/`rejected` для DPO |
-| `train_dpo.py` | DPO-обучение LoRA-адаптера Qwen3-4B |
-| `export_gguf.py` | Слияние LoRA и экспорт в GGUF (q4_k_m) |
-| `smoke_test.py` | Проверка, что обучение помещается в VRAM (8 ГБ) |
-| `test_common.py` | Сквозной тест инструментов RAG |
-| `test_trained_model.py` | Проверка дообученной модели в изоляции |
-| `test_transcript_libs.py` | Сравнение библиотек для получения транскриптов |
-| `prompts.jsonl` | Набор из 105 промптов для сбора датасета |
-| `main.py` | Точка входа-заглушка |
+| `agent/graph.py` | Лениво собирает граф и открывает SQLite-чекпоинтер |
+| `rag/tools.py` | Инструменты поиска, индексации и RAG-поиска |
+| `rag/reranker.py` | Cross-Encoder для переранжирования фрагментов |
+| `config.py` | Единая конфигурация, переопределяется через `.env` |
+| `training/` | Полный цикл: сбор → пары → DPO → GGUF |
+| `scripts/` | Ручные проверки с сетью, LLM и GPU |
+| `tests/` | Быстрые тесты, пригодные для CI |
 
 Сгенерированные артефакты (`dataset/`, `chroma_db/`, `lora_model/`, `model_gguf*`, `outputs/`,
 `models/`, `unsloth_compiled_cache/`) и состояние диалога (`agent_memory.db*`) в репозиторий
@@ -194,9 +235,9 @@ models/
 (например, `Qwen/Qwen3-Reranker-0.6B`) и поставить `HF_HUB_OFFLINE=0` — тогда модель
 будет скачана автоматически при первом запуске.
 
-Для запросов к YouTube, которым нужна авторизация (например, для `yt-dlp`), положите
-`cookies.txt` в корень проекта или укажите путь в `COOKIES_FILE`. Файлы `.env` и
-`cookies*.txt` исключены из git.
+Для запросов к YouTube, которым нужна авторизация, положите `cookies.txt` в корень проекта
+или укажите путь в `COOKIES_FILE`. Файл используется и для поиска (`yt-dlp`), и для
+транскриптов (`tubescrape`). `.env` и `cookies*.txt` исключены из git.
 
 ## Запуск
 
@@ -204,7 +245,7 @@ models/
 2. Проверьте инструменты:
 
    ```bash
-   uv run python test_common.py
+   uv run python -m scripts.check_common
    ```
 
 3. Запустите веб-интерфейс:
@@ -213,11 +254,33 @@ models/
    uv run streamlit run app_web.py
    ```
 
+### Если транскрипт не загружается
+
+Проверьте конкретное видео и посмотрите точную ошибку:
+
+```bash
+uv run python -m scripts.check_transcript W3Mm889-mGs
+```
+
+Скрипт покажет доступные языковые дорожки и тип исключения `tubescrape`
+(`TranscriptsDisabledError`, `CaptchaError`, `RateLimitError` и т.д.).
+
+## Тесты
+
+Быстрые тесты не требуют сети, LLM и GPU:
+
+```bash
+uv sync --extra dev
+uv run pytest
+```
+
+Ручные проверки с реальным LLM и моделями лежат в `scripts/` и запускаются отдельно.
+
 ## Цикл обучения
 
 Базовая модель `unsloth/Qwen3-4B-bnb-4bit` скачивается с Hugging Face автоматически при
-первом запуске `smoke_test.py`, `train_dpo.py` или `export_gguf.py`. Результаты обучения
-создаются локально и в git не попадают:
+первом запуске `smoke`, `dpo` или `export_gguf`. Результаты обучения создаются локально
+и в git не попадают:
 
 - `lora_model/` — LoRA-адаптер;
 - `outputs/` — чекпоинты тренера;
@@ -225,22 +288,22 @@ models/
 
 ```bash
 # 1. Собрать траектории по промптам (по умолчанию 105 промптов, 1 роллаут)
-uv run python collect_dataset.py
+uv run python -m youtube_rag.training.collect
 
 # 2. Построить DPO-пары
-uv run python build_dpo_pairs.py
+uv run python -m youtube_rag.training.build_pairs
 
 # 3. Проверить, что обучение помещается в VRAM
-uv run python smoke_test.py
+uv run python -m youtube_rag.training.smoke
 
 # 4. Обучить LoRA-адаптер
-uv run python train_dpo.py
+uv run python -m youtube_rag.training.dpo
 
 # 5. Проверить дообученную модель
-uv run python test_trained_model.py
+uv run python -m scripts.check_trained_model
 
 # 6. Экспортировать в GGUF
-uv run python export_gguf.py
+uv run python -m youtube_rag.training.export_gguf
 ```
 
 После экспорта `.gguf`-файл из `model_gguf/` можно загрузить в LM Studio. Собранные данные

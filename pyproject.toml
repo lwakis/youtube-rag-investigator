@@ -33,6 +33,18 @@ train = [
     "trl>=0.18.2,<=1.15.0",
     "unsloth>=2026.11.10",
 ]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.uv]
+# Это приложение, а не библиотека: uv синхронизирует зависимости, но не
+# пытается собрать и установить сам проект (пакет называется youtube_rag).
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

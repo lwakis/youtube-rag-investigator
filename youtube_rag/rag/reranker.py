@@ -6,30 +6,47 @@ Bi-Encoder из Chroma быстро находит кандидатов по э�
 """
 
 import os
+from functools import lru_cache
+from typing import Any
 
-from sentence_transformers import CrossEncoder
-
-from config import HF_HUB_OFFLINE, RERANKER_DEVICE, RERANKER_MODEL, RERANKER_TOP_K
-
-# Локальная модель не требует Hugging Face Hub. Для repo id выставьте
-# HF_HUB_OFFLINE=0 в .env.
-if HF_HUB_OFFLINE:
-    os.environ["HF_HUB_OFFLINE"] = "1"
-
-print(f"Загрузка модели-аналитика ({RERANKER_MODEL})...")
-analyst_model = CrossEncoder(RERANKER_MODEL, device=RERANKER_DEVICE)
+from youtube_rag.config import (
+    HF_HUB_OFFLINE,
+    RERANKER_DEVICE,
+    RERANKER_MODEL,
+    RERANKER_TOP_K,
+)
 
 
-def rerank_chunks(query: str, chunks: list[str], top_k: int = RERANKER_TOP_K, threshold: float = 0.0) -> list[str]:
+@lru_cache(maxsize=1)
+def get_reranker() -> Any:
+    """Лениво загружает Cross-Encoder и переиспользует его между вызовами."""
+    from sentence_transformers import CrossEncoder
+
+    # Локальная модель не требует Hugging Face Hub. Для repo id выставьте
+    # HF_HUB_OFFLINE=0 в .env.
+    if HF_HUB_OFFLINE:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+
+    print(f"Загрузка модели-аналитика ({RERANKER_MODEL})...")
+    return CrossEncoder(RERANKER_MODEL, device=RERANKER_DEVICE)
+
+
+def rerank_chunks(
+    query: str,
+    chunks: list[str],
+    top_k: int = RERANKER_TOP_K,
+    threshold: float = 0.0,
+) -> list[str]:
     """Возвращает top_k наиболее релевантных фрагментов, отсекая оценки ниже threshold."""
     if not chunks:
         return []
 
+    model = get_reranker()
     pairs = [[query, chunk] for chunk in chunks]
-    scores = analyst_model.predict(pairs)
+    scores = model.predict(pairs)
 
     scored_chunks = list(zip(scores, chunks))
-    scored_chunks.sort(key=lambda x: x[0], reverse=True)
+    scored_chunks.sort(key=lambda item: item[0], reverse=True)
 
     print(f"   [ANALYST] Оценки релевантности: {[round(float(s), 2) for s, _ in scored_chunks]}")
 
@@ -53,7 +70,5 @@ if __name__ == "__main__":
     ]
 
     print(f"Вопрос: {test_query}")
-    best_chunks = rerank_chunks(test_query, test_chunks)
-    print("\nЛучшие куски после аналитика:")
-    for i, chunk in enumerate(best_chunks):
-        print(f"{i+1}. {chunk}")
+    for index, chunk in enumerate(rerank_chunks(test_query, test_chunks), start=1):
+        print(f"{index}. {chunk}")
