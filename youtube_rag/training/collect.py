@@ -27,6 +27,7 @@ from youtube_rag.agent.guards import (
     has_tool_call,
     has_tool_call_after,
     indexed_video_ids,
+    indexed_video_id_without_search,
     last_search_in_empty,
     last_tool_failed,
     make_tool_call_message,
@@ -65,9 +66,15 @@ def plan_node(state: AgentState) -> dict:
         response = AIMessage(content=response.content or "", tool_calls=[calls[0]])
         calls = [calls[0]]
 
+    has_search_in = has_tool_call_after(
+        state["messages"], "search_in_video", "index_video"
+    )
+    pending_search_id = indexed_video_id_without_search(state["messages"])
+    first_call_name = calls[0].get("name") if calls else None
+
     # Модель может искать внутри видео, которое ещё не проиндексировала.
     # В траектории вместо ошибки сразу ставим недостающую индексацию.
-    if calls and calls[0].get("name") == "search_in_video":
+    if first_call_name == "search_in_video":
         target_id = (calls[0].get("args") or {}).get("video_id")
         if target_id and str(target_id) not in indexed_video_ids(state["messages"]):
             print(
@@ -81,14 +88,27 @@ def plan_node(state: AgentState) -> dict:
                 content="Сначала индексирую видео.",
             )
 
+    # Не даём индексировать следующее видео, пока не выполнен поиск по текущему.
+    elif first_call_name == "index_video" and pending_search_id:
+        print(
+            f"   [GUARD] нет поиска по видео {pending_search_id}, "
+            "заменяем index_video на search_in_video"
+        )
+        response = make_tool_call_message(
+            name="search_in_video",
+            args={
+                "video_id": pending_search_id,
+                "query": first_user_content(state["messages"]),
+            },
+            call_id=calls[0].get("id") or "forced_search_in_pre_001",
+            content="Сначала ищу внутри уже проиндексированного видео.",
+        )
+
     # GUARD 2: если модель не вызвала инструмент, граф сам подставляет
     # недостающий шаг вместо того, чтобы принять преждевременный ответ.
     if not calls:
         has_search = has_tool_call(state["messages"], "search_videos")
         has_index = has_tool_call(state["messages"], "index_video")
-        has_search_in = has_tool_call_after(
-            state["messages"], "search_in_video", "index_video"
-        )
         next_video_id = next_unindexed_video_id(state["messages"])
 
         # ШАГ 0: модель вообще ничего не сделала.

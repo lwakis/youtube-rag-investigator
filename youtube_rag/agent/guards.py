@@ -154,6 +154,31 @@ def next_unindexed_video_id(messages: Sequence[BaseMessage]) -> str | None:
     return None
 
 
+def indexed_video_id_without_search(messages: Sequence[BaseMessage]) -> str | None:
+    """Возвращает проиндексированное видео, по которому ещё не было поиска.
+
+    Нужно, чтобы модель не индексировала несколько видео подряд и не сжигала
+    бюджет, пропуская ``search_in_video``.
+    """
+    if has_tool_call_after(messages, "search_in_video", "index_video"):
+        return None
+
+    video_id = extract_indexed_video_id(messages)
+    if video_id and video_id in indexed_video_ids(messages):
+        return video_id
+    return None
+
+
+def filter_sources(sources: Sequence[str], allowed: set[str]) -> list[str]:
+    """Оставляет только реально проиндексированные видео, сохраняя порядок.
+
+    Модель может приписать источнику ID из результатов поиска, который так и не
+    был проиндексирован. Такой ID нельзя показывать как источник ответа.
+    """
+    unique = dict.fromkeys(str(source) for source in sources)
+    return [source for source in unique if source in allowed]
+
+
 def extract_indexed_video_id(messages: Sequence[BaseMessage]) -> str | None:
     """Находит `video_id`, который агент передал в `index_video`."""
     for message in reversed(messages):

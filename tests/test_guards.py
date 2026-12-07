@@ -7,10 +7,12 @@ from langchain_core.messages import AIMessage, ToolMessage
 from youtube_rag.agent.guards import (
     extract_indexed_video_id,
     extract_video_id,
+    filter_sources,
     first_user_content,
     has_tool_call,
     has_tool_call_after,
     indexed_video_ids,
+    indexed_video_id_without_search,
     last_search_in_empty,
     last_tool_failed,
     next_unindexed_video_id,
@@ -111,6 +113,56 @@ def test_no_next_video_when_all_attempted():
         ),
     ]
     assert next_unindexed_video_id(messages) is None
+
+
+def test_finds_indexed_video_without_search():
+    messages = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "index_video",
+                    "args": {"video_id": "aaaaaaaaaaa"},
+                    "id": "1",
+                }
+            ],
+        ),
+        ToolMessage(
+            content="Успех! Видео aaaaaaaaaaa проиндексировано.",
+            tool_call_id="1",
+            name="index_video",
+        ),
+    ]
+    assert indexed_video_id_without_search(messages) == "aaaaaaaaaaa"
+
+    messages.append(
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "search_in_video",
+                    "args": {"video_id": "aaaaaaaaaaa", "query": "вопрос"},
+                    "id": "2",
+                }
+            ],
+        )
+    )
+    messages.append(
+        ToolMessage(
+            content="Найденные фрагменты (отфильтровано аналитиком):\nтекст",
+            tool_call_id="2",
+            name="search_in_video",
+        )
+    )
+    assert indexed_video_id_without_search(messages) is None
+
+
+def test_filters_sources_to_indexed_videos():
+    sources = ["aaaaaaaaaaa", "bbbbbbbbbbb", "aaaaaaaaaaa", "ccccccccccc"]
+    assert filter_sources(sources, {"aaaaaaaaaaa", "ccccccccccc"}) == [
+        "aaaaaaaaaaa",
+        "ccccccccccc",
+    ]
 
 
 def test_tracks_successfully_indexed_videos():
