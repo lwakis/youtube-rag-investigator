@@ -7,9 +7,10 @@
 from unsloth import FastLanguageModel
 
 from common import TOOLS
+from config import LORA_DIR
 
 model, tokenizer = FastLanguageModel.from_pretrained(
-    model_name="lora_model",
+    model_name=str(LORA_DIR),
     max_seq_length=2048,
     load_in_4bit=True,
 )

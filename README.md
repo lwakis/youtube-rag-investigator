@@ -57,6 +57,8 @@ RAG-агент, который отвечает на вопросы **тольк
 
 | Файл | Описание |
 |---|---|
+| `config.py` | Модели, провайдер LLM и пути (переопределяются через `.env`) |
+| `.env.example` | Пример локальной конфигурации |
 | `common.py` | Embedding-модель, ChromaDB, инструменты агента, фабрика LLM |
 | `encoder_analyst.py` | Cross-Encoder для переранжирования фрагментов |
 | `final_agent.py` | Граф LangGraph для рантайма агента |
@@ -82,7 +84,7 @@ RAG-агент, который отвечает на вопросы **тольк
 ## Стек
 
 - **Оркестрация:** LangGraph, LangChain
-- **LLM рантайм:** LM Studio (OpenAI-совместимый API, `http://localhost:1234/v1`)
+- **LLM рантайм:** любой OpenAI-совместимый сервер (LM Studio, Ollama, vLLM)
 - **Векторная база:** ChromaDB
 - **Эмбеддинги:** `paraphrase-multilingual-MiniLM-L12-v2`
 - **Reranker:** `Qwen3-Reranker-0.6B`
@@ -116,21 +118,71 @@ uv sync --extra train
 совместимую сборку. Для другой версии CUDA поменяйте URL индекса в `pyproject.toml`.
 
 `uv sync --extra train` ставит тренировочные зависимости в то же окружение `.venv`.
-После этого из него работают и `streamlit run app_web.py`, и скрипты обучения.
+После этого из него работают и `uv run streamlit run app_web.py`, и скрипты обучения.
 
 ## Настройка
 
-Создайте файл `.env` в корне проекта:
+Все модели, провайдер LLM и пути задаются в `config.py` и переопределяются через `.env`.
+Скопируйте пример и отредактируйте значения:
 
-```env
-LM_STUDIO_MODEL=mi/qwen3-4b
+```bash
+# Linux / macOS
+cp .env.example .env
+
+# Windows PowerShell
+Copy-Item .env.example .env
 ```
 
-`LM_STUDIO_MODEL` — идентификатор модели в LM Studio. Для запросов к YouTube, которым нужна
-авторизация (например, для `yt-dlp`), можно положить `cookies.txt` в корень проекта. Файлы
-`.env` и `cookies*.txt` исключены из git.
+Основные переменные:
 
-Перед запуском положите модели в `models/`:
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `LM_STUDIO_MODEL` | `mi/qwen3-4b` | ID модели в OpenAI-совместимом сервере |
+| `LM_STUDIO_BASE_URL` | `http://localhost:1234/v1` | Адрес сервера (LM Studio, Ollama, vLLM) |
+| `LM_STUDIO_API_KEY` | `lm-studio` | Ключ; для локальных серверов обычно любой |
+| `EMBEDDING_MODEL` | `models/paraphrase-multilingual-MiniLM-L12-v2` | Bi-Encoder для векторного поиска |
+| `RERANKER_MODEL` | `models/qwen3-reranker-0.6b` | Cross-Encoder для переранжирования |
+| `EMBEDDING_DEVICE` / `RERANKER_DEVICE` | `cpu` | `cpu` или `cuda` |
+| `HF_HUB_OFFLINE` | `1` | `1` — только локальные файлы, `0` — разрешить HF Hub |
+| `COOKIES_FILE` | `cookies.txt` | Cookies для авторизованных запросов к YouTube |
+
+Провайдер LLM не привязан к LM Studio: подойдёт любой сервер с OpenAI-совместимым API.
+Например, для Ollama:
+
+```env
+LM_STUDIO_MODEL=qwen3:4b
+LM_STUDIO_BASE_URL=http://localhost:11434/v1
+LM_STUDIO_API_KEY=ollama
+```
+
+Модель должна поддерживать вызов инструментов (tool calling), иначе агент не сможет
+пользоваться `search_videos`, `index_video` и `search_in_video`.
+
+### Модели для поиска
+
+Нужны **две разные** модели, они выполняют разные задачи и не заменяют друг друга:
+
+| Роль | Модель | Ссылка |
+|---|---|---|
+| Эмбеддинги (быстрый поиск кандидатов) | `paraphrase-multilingual-MiniLM-L12-v2` | [sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2) |
+| Реранкер (точный порядок фрагментов) | `Qwen3-Reranker-0.6B` | [Qwen/Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) |
+
+Скачать обе в `models/`:
+
+```bash
+uv run hf download sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
+  --local-dir models/paraphrase-multilingual-MiniLM-L12-v2
+
+uv run hf download Qwen/Qwen3-Reranker-0.6B \
+  --local-dir models/qwen3-reranker-0.6b
+```
+
+`hf` входит в `huggingface_hub`, который уже установлен как зависимость
+`sentence-transformers`. Если виртуальное окружение активировано, `uv run` можно опустить.
+Если в окружении выставлен `HF_HUB_OFFLINE=1`, для скачивания временно выполните
+`HF_HUB_OFFLINE=0 uv run hf download ...`.
+
+Структура должна получиться такой:
 
 ```
 models/
@@ -138,41 +190,57 @@ models/
 └── qwen3-reranker-0.6b/
 ```
 
+Вместо локального пути можно указать Hugging Face repo id
+(например, `Qwen/Qwen3-Reranker-0.6B`) и поставить `HF_HUB_OFFLINE=0` — тогда модель
+будет скачана автоматически при первом запуске.
+
+Для запросов к YouTube, которым нужна авторизация (например, для `yt-dlp`), положите
+`cookies.txt` в корень проекта или укажите путь в `COOKIES_FILE`. Файлы `.env` и
+`cookies*.txt` исключены из git.
+
 ## Запуск
 
 1. Запустите LM Studio и включите локальный сервер.
 2. Проверьте инструменты:
 
    ```bash
-   python test_common.py
+   uv run python test_common.py
    ```
 
 3. Запустите веб-интерфейс:
 
    ```bash
-   streamlit run app_web.py
+   uv run streamlit run app_web.py
    ```
 
 ## Цикл обучения
 
+Базовая модель `unsloth/Qwen3-4B-bnb-4bit` скачивается с Hugging Face автоматически при
+первом запуске `smoke_test.py`, `train_dpo.py` или `export_gguf.py`. Результаты обучения
+создаются локально и в git не попадают:
+
+- `lora_model/` — LoRA-адаптер;
+- `outputs/` — чекпоинты тренера;
+- `model_gguf/` — итоговый `.gguf` для LM Studio.
+
 ```bash
 # 1. Собрать траектории по промптам (по умолчанию 105 промптов, 1 роллаут)
-python collect_dataset.py
+uv run python collect_dataset.py
 
 # 2. Построить DPO-пары
-python build_dpo_pairs.py
+uv run python build_dpo_pairs.py
 
 # 3. Проверить, что обучение помещается в VRAM
-python smoke_test.py
+uv run python smoke_test.py
 
 # 4. Обучить LoRA-адаптер
-python train_dpo.py
+uv run python train_dpo.py
 
 # 5. Проверить дообученную модель
-python test_trained_model.py
+uv run python test_trained_model.py
 
 # 6. Экспортировать в GGUF
-python export_gguf.py
+uv run python export_gguf.py
 ```
 
 После экспорта `.gguf`-файл из `model_gguf/` можно загрузить в LM Studio. Собранные данные
@@ -181,3 +249,8 @@ python export_gguf.py
 - `dataset/trajectories_raw.jsonl` — все роллауты с признаком валидности;
 - `dataset/trajectories_validated.jsonl` — только траектории с `index_video` и `search_in_video`;
 - `dataset/dpo_pairs.jsonl` — пары `prompt` / `chosen` / `rejected` для DPO.
+
+## Лицензия
+
+Проект распространяется под лицензией [MIT](LICENSE).
+

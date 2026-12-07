@@ -3,13 +3,15 @@
 import torch
 from unsloth import FastLanguageModel
 
+from config import TRAIN_BASE_MODEL
+
 max_seq_length = 512  # Размер контекста, подобранный под 8 ГБ VRAM
 dtype = None          # Автоопределение (bfloat16 при поддержке)
 load_in_4bit = True
 
-print("Загрузка модели Qwen3-4B (4-bit)...")
+print(f"Загрузка модели {TRAIN_BASE_MODEL} (4-bit)...")
 model, tokenizer = FastLanguageModel.from_pretrained(
-    model_name="unsloth/Qwen3-4B-bnb-4bit",  # Готовая 4-битная версия
+    model_name=TRAIN_BASE_MODEL,
     max_seq_length=max_seq_length,
     dtype=dtype,
     load_in_4bit=load_in_4bit,

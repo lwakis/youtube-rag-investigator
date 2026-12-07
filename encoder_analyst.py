@@ -6,19 +6,21 @@ Bi-Encoder из Chroma быстро находит кандидатов по э�
 """
 
 import os
-from pathlib import Path
 
 from sentence_transformers import CrossEncoder
 
-# Модель лежит локально, поэтому Hugging Face Hub не нужен.
-os.environ["HF_HUB_OFFLINE"] = "1"
-model_path = str(Path(__file__).resolve().parent / "models" / "qwen3-reranker-0.6b")
+from config import HF_HUB_OFFLINE, RERANKER_DEVICE, RERANKER_MODEL, RERANKER_TOP_K
 
-print("Загрузка модели-аналитика (Qwen3-Reranker) с диска...")
-analyst_model = CrossEncoder(model_path)
+# Локальная модель не требует Hugging Face Hub. Для repo id выставьте
+# HF_HUB_OFFLINE=0 в .env.
+if HF_HUB_OFFLINE:
+    os.environ["HF_HUB_OFFLINE"] = "1"
+
+print(f"Загрузка модели-аналитика ({RERANKER_MODEL})...")
+analyst_model = CrossEncoder(RERANKER_MODEL, device=RERANKER_DEVICE)
 
 
-def rerank_chunks(query: str, chunks: list[str], top_k: int = 3, threshold: float = 0.0) -> list[str]:
+def rerank_chunks(query: str, chunks: list[str], top_k: int = RERANKER_TOP_K, threshold: float = 0.0) -> list[str]:
     """Возвращает top_k наиболее релевантных фрагментов, отсекая оценки ниже threshold."""
     if not chunks:
         return []

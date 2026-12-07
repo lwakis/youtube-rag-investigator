@@ -9,14 +9,16 @@ from datasets import load_dataset
 from unsloth import FastLanguageModel, PatchDPOTrainer
 from trl import DPOTrainer, DPOConfig
 
+from config import DATASET_DIR, LORA_DIR, OUTPUT_DIR, TRAIN_BASE_MODEL
+
 PatchDPOTrainer()
 
 max_seq_length = 1024  # Длина контекста достаточна для текущего формата ответов
 load_in_4bit = True
 
-print("1. Загрузка базовой модели Qwen3-4B...")
+print(f"1. Загрузка базовой модели {TRAIN_BASE_MODEL}...")
 model, tokenizer = FastLanguageModel.from_pretrained(
-    model_name="unsloth/Qwen3-4B-bnb-4bit",
+    model_name=TRAIN_BASE_MODEL,
     max_seq_length=max_seq_length,
     dtype=None,
     load_in_4bit=load_in_4bit,
@@ -34,7 +36,7 @@ model = FastLanguageModel.get_peft_model(
 )
 
 print("2. Загрузка датасета...")
-dataset = load_dataset("json", data_files="dataset/dpo_pairs.jsonl", split="train")
+dataset = load_dataset("json", data_files=str(DATASET_DIR / "dpo_pairs.jsonl"), split="train")
 print(f"Загружено {len(dataset)} пар для обучения.")
 
 print("3. Запуск обучения...")
@@ -55,7 +57,7 @@ dpo_trainer = DPOTrainer(
         weight_decay=0.01,
         lr_scheduler_type="linear",
         seed=3407,
-        output_dir="outputs",
+        output_dir=str(OUTPUT_DIR),
         max_length=max_seq_length,
         max_prompt_length=256,
     ),
@@ -66,6 +68,6 @@ dpo_trainer = DPOTrainer(
 dpo_trainer.train()
 
 print("4. Сохранение LoRA-адаптера...")
-model.save_pretrained("lora_model")
-tokenizer.save_pretrained("lora_model")
-print("✅ Обучение завершено! Модель сохранена в папке lora_model.")
+model.save_pretrained(str(LORA_DIR))
+tokenizer.save_pretrained(str(LORA_DIR))
+print(f"✅ Обучение завершено! Модель сохранена в папке {LORA_DIR}.")

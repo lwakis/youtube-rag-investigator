@@ -4,7 +4,6 @@
 (`collect_dataset.py`), поэтому здесь нет логики конкретного графа.
 """
 
-import os
 from pathlib import Path
 
 from tubescrape import YouTube
@@ -14,31 +13,41 @@ from langchain_core.messages import BaseMessage
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
-from dotenv import load_dotenv
 from encoder_analyst import rerank_chunks
+from config import (
+    CHROMA_COLLECTION,
+    CHROMA_DIR,
+    CHUNK_OVERLAP,
+    CHUNK_SIZE,
+    COOKIES_FILE,
+    EMBEDDING_DEVICE,
+    EMBEDDING_MODEL,
+    LLM_API_KEY,
+    LLM_BASE_URL,
+    LLM_MODEL,
+    LLM_TEMPERATURE,
+    RERANK_TOP_K,
+    VECTOR_SEARCH_K,
+)
 
-
-load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
 
 # ==========================================
 # 1. ВЕКТОРНАЯ БАЗА (ChromaDB)
 # ==========================================
 # Небольшая многоязычная embedding-модель, работает на CPU.
-# Путь локальный: модель не скачивается из Hugging Face при каждом запуске.
-model_path = str(Path(__file__).resolve().parent / "models" / "paraphrase-multilingual-MiniLM-L12-v2")
-
+# Путь и устройство задаются в config.py / .env.
 embeddings = HuggingFaceEmbeddings(
-    model_name=model_path,
-    model_kwargs={'device': 'cpu'},
+    model_name=EMBEDDING_MODEL,
+    model_kwargs={'device': EMBEDDING_DEVICE},
     encode_kwargs={'normalize_embeddings': True}
 )
 
 # Коллекция общая для всех видео; принадлежность фрагмента видео хранится
 # в метаданных video_id и используется как фильтр при поиске.
 vectorstore = Chroma(
-    collection_name="youtube_transcripts",
+    collection_name=CHROMA_COLLECTION,
     embedding_function=embeddings,
-    persist_directory="./chroma_db"
+    persist_directory=CHROMA_DIR
 )
 
 # ==========================================
@@ -52,8 +61,9 @@ def search_videos(query: str) -> str:
     # в лимиты, чем при загрузке субтитров.
     import yt_dlp
     ydl_opts = {"quiet": True, "extract_flat": True, "force_generic_extractor": True}
-    # Если рядом лежит cookies.txt, используем его для авторизованных запросов.
-    cookie_file = Path(__file__).resolve().parent / "cookies.txt"
+    # Если cookies.txt найден (путь задаётся в .env), используем его для
+    # авторизованных запросов.
+    cookie_file = Path(COOKIES_FILE)
     if cookie_file.exists():
         ydl_opts["cookiefile"] = str(cookie_file)
     try:
@@ -98,8 +108,10 @@ def index_video(video_id: str) -> str:
     if "Ошибка" in text or "недоступен" in text.lower():
         return text
 
-    # Чанки по 1000 символов с перекрытием 200 сохраняют контекст на границах.
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+    # Чанки с перекрытием сохраняют контекст на границах.
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP
+    )
     chunks = text_splitter.split_text(text)
 
     # ID детерминированы: video_id + порядковый номер чанка.
@@ -115,17 +127,17 @@ def search_in_video(video_id: str, query: str) -> str:
     """Ищет информацию внутри конкретного видео по смыслу, используя аналитика (Reranker)."""
     print(f"   [RAG] Ищем '{query}' в видео {video_id}")
 
-    # 1. Bi-Encoder быстро достаёт 6 кандидатов из Chroma.
+    # 1. Bi-Encoder быстро достаёт кандидатов из Chroma.
     results = vectorstore.similarity_search(
-        query, k=6, filter={"video_id": video_id}
+        query, k=VECTOR_SEARCH_K, filter={"video_id": video_id}
     )
 
     if not results:
         return "В этом видео не найдено информации по запросу."
 
-    # 2. Cross-Encoder точнее оценивает пары «вопрос — фрагмент» и оставляет топ-3.
+    # 2. Cross-Encoder точнее оценивает пары «вопрос — фрагмент» и оставляет top_k.
     raw_chunks = [doc.page_content for doc in results]
-    best_chunks = rerank_chunks(query, raw_chunks, top_k=3)
+    best_chunks = rerank_chunks(query, raw_chunks, top_k=RERANK_TOP_K)
 
     # 3. Возвращаем фрагменты одним текстом, чтобы модель видела их в контексте.
     context = "\n\n---\n\n".join(best_chunks)
@@ -135,12 +147,12 @@ def search_in_video(video_id: str, query: str) -> str:
 TOOLS = [search_videos, index_video, search_in_video]
 TOOLS_BY_NAME = {t.name: t for t in TOOLS}
 
-def make_llm(temperature: float = 0) -> ChatOpenAI:
-    """Создаёт клиент к локальному серверу LM Studio (OpenAI-совместимый API)."""
+def make_llm(temperature: float = LLM_TEMPERATURE) -> ChatOpenAI:
+    """Создаёт клиент к OpenAI-совместимому серверу (LM Studio, Ollama, vLLM)."""
     return ChatOpenAI(
-        model=os.getenv("LM_STUDIO_MODEL", "mi/qwen3-4b"),
-        base_url="http://localhost:1234/v1",
-        api_key="lm-studio",
+        model=LLM_MODEL,
+        base_url=LLM_BASE_URL,
+        api_key=LLM_API_KEY,
         temperature=temperature,
     )
 

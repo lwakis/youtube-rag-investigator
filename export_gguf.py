@@ -2,9 +2,11 @@
 
 from unsloth import FastLanguageModel
 
+from config import GGUF_DIR, LORA_DIR
+
 print("Загрузка обученной модели и слияние весов...")
 model, tokenizer = FastLanguageModel.from_pretrained(
-    model_name="lora_model",
+    model_name=str(LORA_DIR),
     max_seq_length=2048,
     load_in_4bit=True,
 )
@@ -12,6 +14,6 @@ model, tokenizer = FastLanguageModel.from_pretrained(
 print("Начинаем конвертацию в GGUF...")
 # Unsloth сливает LoRA с базовой моделью и сохраняет квантованный GGUF
 # в папку model_gguf.
-model.save_pretrained_gguf("model_gguf", tokenizer, quantization_method="q4_k_m")
+model.save_pretrained_gguf(str(GGUF_DIR), tokenizer, quantization_method="q4_k_m")
 
-print("✅ Готово! Файл .gguf сохранён в папке model_gguf.")
+print(f"✅ Готово! Файл .gguf сохранён в папке {GGUF_DIR}.")
