@@ -28,6 +28,8 @@ from youtube_rag.agent.guards import (
     first_user_content,
     has_tool_call,
     has_tool_call_after,
+    indexed_video_ids,
+    last_search_in_empty,
     last_tool_failed,
     make_tool_call_message,
     next_unindexed_video_id,
@@ -108,6 +110,24 @@ def agent_node(state: AgentState):
     if len(calls) > 1:
         print(f"   [GUARD] Модель запросила {len(calls)} инструментов, оставляем первый.")
         response = AIMessage(content=response.content or "", tool_calls=[calls[0]])
+        calls = [calls[0]]
+
+    # Модель иногда ищет внутри видео, которое ещё не индексировала (например,
+    # увидела подходящее название в результатах поиска). Вместо ошибки и
+    # повторного круга сразу индексируем это видео.
+    if calls and calls[0].get("name") == "search_in_video":
+        target_id = (calls[0].get("args") or {}).get("video_id")
+        if target_id and str(target_id) not in indexed_video_ids(state["messages"]):
+            print(
+                f"   [GUARD] Видео {target_id} ещё не проиндексировано, "
+                "заменяем search_in_video на index_video."
+            )
+            response = make_tool_call_message(
+                name="index_video",
+                args={"video_id": str(target_id)},
+                call_id=calls[0].get("id") or "forced_index_pre_001",
+                content="Сначала индексирую видео.",
+            )
 
     if not calls:
         has_search = has_tool_call(state["messages"], "search_videos")
@@ -115,6 +135,7 @@ def agent_node(state: AgentState):
         has_search_in = has_tool_call_after(
             state["messages"], "search_in_video", "index_video"
         )
+        next_video_id = next_unindexed_video_id(state["messages"])
 
         # ШАГ 0: модель пытается ответить, вообще не начав поиск.
         if not has_search:
@@ -126,26 +147,28 @@ def agent_node(state: AgentState):
                 content="Начинаю поиск.",
             )
 
-        # ШАГ 1: берём следующее видео, которое ещё не пытались индексировать.
-        # Если предыдущая индексация упала (нет субтитров, капча), пробуем
-        # следующее из результатов поиска, а не отвечаем по первому.
-        elif not has_index or last_tool_failed(state["messages"], "index_video"):
-            video_id = next_unindexed_video_id(state["messages"])
-            if video_id:
-                print(f"   [GUARD] Индексируем видео {video_id}.")
-                response = make_tool_call_message(
-                    name="index_video",
-                    args={"video_id": video_id},
-                    call_id="forced_index_001",
-                    content="Принудительно индексируем найденное видео.",
-                )
-            else:
-                response = AIMessage(
-                    content="Не удалось получить транскрипт ни одного из найденных видео."
-                )
+        # ШАГ 1: индексируем следующее видео. Поводом может быть отсутствие
+        # индексации, сбой предыдущей попытки или пустой поиск внутри видео.
+        elif next_video_id and (
+            not has_index
+            or last_tool_failed(state["messages"], "index_video")
+            or (has_search_in and last_search_in_empty(state["messages"]))
+        ):
+            print(f"   [GUARD] Индексируем видео {next_video_id}.")
+            response = make_tool_call_message(
+                name="index_video",
+                args={"video_id": next_video_id},
+                call_id="forced_index_001",
+                content="Принудительно индексируем найденное видео.",
+            )
+
+        elif not has_index:
+            response = AIMessage(
+                content="Не удалось получить транскрипт ни одного из найденных видео."
+            )
 
         # ШАГ 2: видео проиндексировано, но поиск по фрагментам не выполнялся.
-        elif not has_search_in:
+        elif not has_search_in and not last_tool_failed(state["messages"], "index_video"):
             print("   [GUARD] Нет поиска по фрагментам. Заставляем search_in_video.")
             video_id = extract_indexed_video_id(state["messages"])
             if video_id:

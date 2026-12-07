@@ -10,6 +10,8 @@ from youtube_rag.agent.guards import (
     first_user_content,
     has_tool_call,
     has_tool_call_after,
+    indexed_video_ids,
+    last_search_in_empty,
     last_tool_failed,
     next_unindexed_video_id,
 )
@@ -109,3 +111,62 @@ def test_no_next_video_when_all_attempted():
         ),
     ]
     assert next_unindexed_video_id(messages) is None
+
+
+def test_tracks_successfully_indexed_videos():
+    messages = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "index_video",
+                    "args": {"video_id": "aaaaaaaaaaa"},
+                    "id": "1",
+                }
+            ],
+        ),
+        ToolMessage(
+            content="Успех! Видео aaaaaaaaaaa проиндексировано.",
+            tool_call_id="1",
+            name="index_video",
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "index_video",
+                    "args": {"video_id": "bbbbbbbbbbb"},
+                    "id": "2",
+                }
+            ],
+        ),
+        ToolMessage(
+            content="Ошибка получения транскрипта (TranscriptsDisabledError)",
+            tool_call_id="2",
+            name="index_video",
+        ),
+    ]
+    assert indexed_video_ids(messages) == {"aaaaaaaaaaa"}
+
+
+def test_detects_empty_search_in_video():
+    empty = ToolMessage(
+        content="Найденные фрагменты (отфильтровано аналитиком):\n",
+        tool_call_id="1",
+        name="search_in_video",
+    )
+    assert last_search_in_empty([empty]) is True
+
+    filled = ToolMessage(
+        content="Найденные фрагменты (отфильтровано аналитиком):\nтекст",
+        tool_call_id="2",
+        name="search_in_video",
+    )
+    assert last_search_in_empty([filled]) is False
+
+    not_indexed = ToolMessage(
+        content="Видео aaaaaaaaaaa ещё не проиндексировано.",
+        tool_call_id="3",
+        name="search_in_video",
+    )
+    assert last_search_in_empty([not_indexed]) is True

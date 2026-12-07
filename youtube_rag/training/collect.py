@@ -26,6 +26,8 @@ from youtube_rag.agent.guards import (
     first_user_content,
     has_tool_call,
     has_tool_call_after,
+    indexed_video_ids,
+    last_search_in_empty,
     last_tool_failed,
     make_tool_call_message,
     next_unindexed_video_id,
@@ -63,6 +65,22 @@ def plan_node(state: AgentState) -> dict:
         response = AIMessage(content=response.content or "", tool_calls=[calls[0]])
         calls = [calls[0]]
 
+    # Модель может искать внутри видео, которое ещё не проиндексировала.
+    # В траектории вместо ошибки сразу ставим недостающую индексацию.
+    if calls and calls[0].get("name") == "search_in_video":
+        target_id = (calls[0].get("args") or {}).get("video_id")
+        if target_id and str(target_id) not in indexed_video_ids(state["messages"]):
+            print(
+                f"   [GUARD] видео {target_id} не проиндексировано, "
+                "заменяем search_in_video на index_video"
+            )
+            response = make_tool_call_message(
+                name="index_video",
+                args={"video_id": str(target_id)},
+                call_id=calls[0].get("id") or "forced_index_pre_001",
+                content="Сначала индексирую видео.",
+            )
+
     # GUARD 2: если модель не вызвала инструмент, граф сам подставляет
     # недостающий шаг вместо того, чтобы принять преждевременный ответ.
     if not calls:
@@ -71,6 +89,7 @@ def plan_node(state: AgentState) -> dict:
         has_search_in = has_tool_call_after(
             state["messages"], "search_in_video", "index_video"
         )
+        next_video_id = next_unindexed_video_id(state["messages"])
 
         # ШАГ 0: модель вообще ничего не сделала.
         if not has_search:
@@ -84,24 +103,28 @@ def plan_node(state: AgentState) -> dict:
             )
 
         # ШАГ А: индексируем следующее ещё не обработанное видео.
-        # Если предыдущая попытка упала, берём следующий результат поиска.
-        elif not has_index or last_tool_failed(state["messages"], "index_video"):
-            video_id = next_unindexed_video_id(state["messages"])
-            if video_id:
-                print(f"   [GUARD] Индексирую видео {video_id}.")
-                response = make_tool_call_message(
-                    name="index_video",
-                    args={"video_id": video_id},
-                    call_id="forced_index_001",
-                    content="Индексирую видео.",
-                )
-            else:
-                response = AIMessage(
-                    content="Не удалось получить транскрипт ни одного из найденных видео."
-                )
+        # Поводом может быть отсутствие индексации, сбой предыдущей попытки
+        # или пустой поиск внутри уже проиндексированного видео.
+        elif next_video_id and (
+            not has_index
+            or last_tool_failed(state["messages"], "index_video")
+            or (has_search_in and last_search_in_empty(state["messages"]))
+        ):
+            print(f"   [GUARD] Индексирую видео {next_video_id}.")
+            response = make_tool_call_message(
+                name="index_video",
+                args={"video_id": next_video_id},
+                call_id="forced_index_001",
+                content="Индексирую видео.",
+            )
+
+        elif not has_index:
+            response = AIMessage(
+                content="Не удалось получить транскрипт ни одного из найденных видео."
+            )
 
         # ШАГ Б: видео проиндексировано, но поиск по фрагментам не выполнялся.
-        elif has_index and not has_search_in:
+        elif not has_search_in and not last_tool_failed(state["messages"], "index_video"):
             print(
                 "   [GUARD] Видео проиндексировано, но нет поиска. "
                 "Заставляем вызвать search_in_video."

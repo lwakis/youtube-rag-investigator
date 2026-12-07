@@ -45,6 +45,9 @@ RERANKER_MODEL = _model_ref(
 )
 RERANKER_DEVICE = os.getenv("RERANKER_DEVICE", "cpu")
 RERANKER_TOP_K = int(os.getenv("RERANKER_TOP_K", "3"))
+# Минимальная вероятность релевантности (0..1). 0 — не отсекать фрагменты,
+# а только сортировать их: CrossEncoder отдаёт logits, а не проценты.
+RERANKER_THRESHOLD = float(os.getenv("RERANKER_THRESHOLD", "0"))
 
 # Локальные пути не требуют сети. Если используешь HF repo id — поставь 0.
 # Импорт конфига не меняет os.environ: рантайм-модули (embeddings, reranker)

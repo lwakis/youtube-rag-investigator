@@ -3,8 +3,14 @@
 Bi-Encoder из Chroma быстро находит кандидатов по эмбеддингам, но не учитывает
 взаимодействие слов запроса и фрагмента. Cross-Encoder оценивает каждую пару
 «запрос — фрагмент» отдельно и даёт более точный порядок.
+
+Qwen3-Reranker возвращает разницу логитов токенов «yes» и «no», а не готовую
+вероятность. Поэтому сырые оценки могут быть отрицательными даже у осмысленных
+фрагментов: приводим их к вероятности через sigmoid и по умолчанию не отсекаем
+кандидатов, а только сортируем.
 """
 
+import math
 import os
 from functools import lru_cache
 from typing import Any
@@ -13,6 +19,7 @@ from youtube_rag.config import (
     HF_HUB_OFFLINE,
     RERANKER_DEVICE,
     RERANKER_MODEL,
+    RERANKER_THRESHOLD,
     RERANKER_TOP_K,
 )
 
@@ -31,33 +38,64 @@ def get_reranker() -> Any:
     return CrossEncoder(RERANKER_MODEL, device=RERANKER_DEVICE)
 
 
+def _sigmoid(value: float) -> float:
+    """Численно устойчивая sigmoid для произвольных logits."""
+    if value >= 0:
+        return 1.0 / (1.0 + math.exp(-value))
+    exp_value = math.exp(value)
+    return exp_value / (1.0 + exp_value)
+
+
+def _to_probabilities(scores: Any) -> list[float]:
+    """Преобразует logits Cross-Encoder в вероятности через sigmoid."""
+    return [_sigmoid(float(score)) for score in scores]
+
+
 def rerank_chunks(
     query: str,
     chunks: list[str],
     top_k: int = RERANKER_TOP_K,
-    threshold: float = 0.0,
+    threshold: float = RERANKER_THRESHOLD,
 ) -> list[str]:
-    """Возвращает top_k наиболее релевантных фрагментов, отсекая оценки ниже threshold."""
+    """Возвращает top_k наиболее релевантных фрагментов.
+
+    ``threshold`` — минимальная вероятность (0..1). При 0 фрагменты не
+    отсекаются: даже у лучшего кандидата вероятность может быть низкой, если
+    видео лишь частично отвечает на вопрос. Если порог задан и его не прошёл
+    никто, возвращаем лучшие фрагменты, чтобы агент не отвечал «информации
+    нет» при непустой базе.
+    """
     if not chunks:
         return []
 
     model = get_reranker()
     pairs = [[query, chunk] for chunk in chunks]
     scores = model.predict(pairs)
+    probabilities = _to_probabilities(scores)
 
-    scored_chunks = list(zip(scores, chunks))
-    scored_chunks.sort(key=lambda item: item[0], reverse=True)
+    scored_chunks = sorted(
+        zip(probabilities, chunks),
+        key=lambda item: item[0],
+        reverse=True,
+    )
 
-    print(f"   [ANALYST] Оценки релевантности: {[round(float(s), 2) for s, _ in scored_chunks]}")
+    print(
+        "   [ANALYST] Вероятности релевантности: "
+        f"{[round(float(score), 3) for score, _ in scored_chunks]}"
+    )
 
-    # Порог по умолчанию 0: отрицательные оценки считаются нерелевантными.
-    good_chunks = [chunk for score, chunk in scored_chunks if score > threshold]
+    if threshold > 0:
+        relevant = [chunk for score, chunk in scored_chunks if score >= threshold]
+        if not relevant:
+            print(
+                f"   [ANALYST] Все фрагменты ниже порога {threshold}, "
+                "возвращаем лучшие кандидаты."
+            )
+            relevant = [chunk for _, chunk in scored_chunks]
+    else:
+        relevant = [chunk for _, chunk in scored_chunks]
 
-    if not good_chunks:
-        print("   [ANALYST] Все куски признаны мусором (score < 0).")
-        return []
-
-    return good_chunks[:top_k]
+    return relevant[:top_k]
 
 
 if __name__ == "__main__":

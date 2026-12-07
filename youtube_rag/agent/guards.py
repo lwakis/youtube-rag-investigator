@@ -79,12 +79,64 @@ def last_tool_failed(messages: Sequence[BaseMessage], name: str) -> bool:
     message = last_tool_message(messages, name)
     if message is None:
         return False
+    return _looks_like_error(str(message.content))
 
-    text = str(message.content).lower()
+
+def _looks_like_error(text: str) -> bool:
+    """Эвристика по тексту результата инструмента."""
+    lowered = text.lower()
     return any(
-        marker in text
+        marker in lowered
         for marker in ("ошибка", "недоступ", "disabled", "failed", "error")
     )
+
+
+def indexed_video_ids(messages: Sequence[BaseMessage]) -> set[str]:
+    """Возвращает видео, которые успешно проиндексированы.
+
+    Сопоставляем вызов ``index_video`` с его результатом по ``tool_call_id``:
+    повторная индексация уже успешного видео не нужна.
+    """
+    video_by_call: dict[str, str] = {}
+    indexed: set[str] = set()
+
+    for message in messages:
+        for call in getattr(message, "tool_calls", None) or []:
+            if call.get("name") != "index_video":
+                continue
+            video_id = (call.get("args") or {}).get("video_id")
+            call_id = call.get("id")
+            if video_id and call_id:
+                video_by_call[str(call_id)] = str(video_id)
+
+        if getattr(message, "name", None) != "index_video":
+            continue
+        call_id = getattr(message, "tool_call_id", None)
+        video_id = video_by_call.get(str(call_id))
+        if video_id and not _looks_like_error(str(message.content)):
+            indexed.add(video_id)
+
+    return indexed
+
+
+def last_search_in_empty(messages: Sequence[BaseMessage]) -> bool:
+    """Проверяет, что последний ``search_in_video`` не дал фрагментов.
+
+    Такой результат означает, что видео либо не проиндексировано, либо в нём
+    нет ответа. В обоих случаях имеет смысл попробовать следующее видео.
+    """
+    message = last_tool_message(messages, "search_in_video")
+    if message is None:
+        return False
+
+    text = str(message.content)
+    lowered = text.lower()
+    if "не проиндексировано" in lowered or "не найдено информации" in lowered:
+        return True
+
+    marker = "фрагменты (отфильтровано аналитиком):"
+    _, separator, tail = lowered.partition(marker)
+    return bool(separator) and not tail.strip()
 
 
 def next_unindexed_video_id(messages: Sequence[BaseMessage]) -> str | None:

@@ -103,6 +103,15 @@ def search_in_video(video_id: str, query: str) -> str:
     print(f"   [RAG] Ищем '{query}' в видео {video_id}")
     vectorstore = get_vectorstore()
 
+    # Проверяем, что видео вообще есть в базе: иначе Chroma вернёт пустоту,
+    # а модель потратит вызов и решит, что информации нет.
+    existing = vectorstore.get(where={"video_id": video_id})
+    if not existing or not existing["ids"]:
+        return (
+            f"Видео {video_id} ещё не проиндексировано. "
+            "Сначала вызови index_video для этого видео, затем повтори поиск."
+        )
+
     # 1. Bi-Encoder быстро достаёт кандидатов из Chroma.
     results = vectorstore.similarity_search(
         query,
@@ -116,6 +125,9 @@ def search_in_video(video_id: str, query: str) -> str:
     # 2. Cross-Encoder точнее оценивает пары «вопрос — фрагмент» и оставляет top_k.
     raw_chunks = [doc.page_content for doc in results]
     best_chunks = rerank_chunks(query, raw_chunks, top_k=RERANKER_TOP_K)
+
+    if not best_chunks:
+        return "В этом видео не найдено информации по запросу."
 
     # 3. Возвращаем фрагменты одним текстом, чтобы модель видела их в контексте.
     context = "\n\n---\n\n".join(best_chunks)
