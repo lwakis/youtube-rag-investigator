@@ -1,0 +1,46 @@
+[project]
+name = "youtubeagent"
+version = "0.1.0"
+description = "RAG-агент по транскриптам YouTube с циклом DPO-дообучения Qwen3-4B"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "langchain-core>=1.8.4",
+    "langchain-openai>=1.8.5",
+    "langchain-chroma>=1.2.0",
+    "langchain-huggingface>=1.3.0",
+    "langchain-text-splitters>=1.2.0",
+    "langgraph>=1.2.24",
+    "langgraph-checkpoint-sqlite>=3.1.3",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "sentence-transformers>=6.3.0",
+    "streamlit>=1.68.0",
+    # Единая CUDA-сборка PyTorch для агента и обучения.
+    "torch==2.11.0",
+    "torchvision==0.26.0",
+    "tubescrape>=0.6.0",
+    "yt-dlp>=2026.11.23",
+]
+
+[project.optional-dependencies]
+# Тяжёлые зависимости нужны только для сборки датасета и обучения:
+# uv sync --extra train
+train = [
+    # Unsloth поддерживает datasets только < 5.0.0.
+    "datasets>=4.6.0,<5.0.0",
+    # Unsloth пока поддерживает только trl <= 1.15.0.
+    "trl>=0.18.2,<=1.15.0",
+    "unsloth>=2026.11.10",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+# torchvision 0.26 собран строго под torch 2.11.0.
+# Без общего источника uv ставит CPU-torch с PyPI и ломает torchvision.
+torch = [{ index = "pytorch-cu128" }]
+torchvision = [{ index = "pytorch-cu128" }]

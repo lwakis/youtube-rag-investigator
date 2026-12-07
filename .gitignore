@@ -1,0 +1,35 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv/
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+cookies.txt
+cookies*.txt
+*.cookies.txt
+
+# Local runtime state (LangGraph SQLite checkpoint)
+agent_memory.db
+agent_memory.db-shm
+agent_memory.db-wal
+
+# Local model artifacts and caches
+/models/
+/lora_model/
+/model_gguf/
+/model_gguf_gguf/
+/outputs/
+/chroma_db/
+/unsloth_compiled_cache/
+
+# Generated datasets
+/dataset/
