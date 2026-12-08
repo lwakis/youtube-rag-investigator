@@ -1,5 +1,6 @@
 """Streamlit-интерфейс чата с RAG-агентом."""
 
+import time
 import uuid
 
 import streamlit as st
@@ -75,9 +76,19 @@ def main():
 
                 status.update(label="Готово!", state="complete", expanded=False)
 
-            st.markdown(final_answer)
+            # Небольшой эффект печати: отдаём ответ по словам.
+            def stream_text(text):
+                for word in str(text).split():
+                    yield word + " "
+                    time.sleep(0.02)  # пауза между словами, сек
 
-        st.session_state.messages.append({"role": "assistant", "content": final_answer})
+            # write_stream собирает куски генератора в один markdown-блок.
+            st.write_stream(stream_text(final_answer))
+
+            # Сохраняем финальный ответ в историю диалога.
+            st.session_state.messages.append(
+                {"role": "assistant", "content": final_answer}
+            )
 
     # Кнопка сброса создаёт новый thread_id, то есть новый диалог.
     if st.sidebar.button("Очистить историю"):
