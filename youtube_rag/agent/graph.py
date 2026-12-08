@@ -36,7 +36,11 @@ from youtube_rag.agent.guards import (
     make_tool_call_message,
     next_unindexed_video_id,
 )
-from youtube_rag.agent.llm import make_llm
+from youtube_rag.agent.llm import (
+    LLMUnavailableError,
+    invoke_llm,
+    make_llm,
+)
 from youtube_rag.agent.prompts import (
     FINAL_FORMAT_PROMPT,
     SYSTEM_PROMPT,
@@ -71,6 +75,23 @@ def get_checkpointer() -> SqliteSaver:
 
 
 def agent_node(state: AgentState):
+    """Шаг агента с деградацией, если LLM недоступна.
+
+    Ошибка возвращается обычным сообщением без ``tool_calls``: роутер завершит
+    граф, а пользователь увидит текст вместо трейсбека Python.
+    """
+    try:
+        return _agent_node(state)
+    except LLMUnavailableError as error:
+        print(f"   [FALLBACK] {error}")
+        return {
+            "messages": [
+                AIMessage(content=str(error), additional_kwargs={"error": True})
+            ]
+        }
+
+
+def _agent_node(state: AgentState):
     """Один шаг «решение LLM → вызов инструмента или финальный ответ»."""
     llm = get_llm()
 
@@ -93,7 +114,7 @@ def agent_node(state: AgentState):
         print(f"   [GOVERNANCE] 🛑 Блокировка: {reason}")
         # Бюджет исчерпан — просим финальный ответ по уже собранным данным.
         final_prompt = HumanMessage(content=governance_warning(reason))
-        response = llm.invoke(messages + [final_prompt])
+        response = invoke_llm(llm, messages + [final_prompt])
 
         # Если модель всё равно просит инструмент, отсекаем вызов.
         if getattr(response, "tool_calls", None):
@@ -103,7 +124,7 @@ def agent_node(state: AgentState):
             )
         return {"messages": [response]}
 
-    response = llm.invoke(messages)
+    response = invoke_llm(llm, messages)
     calls = getattr(response, "tool_calls", None) or []
 
     # --- GUARD: строго последовательный пайплайн ---
@@ -212,7 +233,7 @@ def agent_node(state: AgentState):
             format_prompt = HumanMessage(content=FINAL_FORMAT_PROMPT)
 
             # Отдельный вызов нужен, чтобы получить именно JSON-ответ.
-            json_response = llm.invoke(messages + [format_prompt])
+            json_response = invoke_llm(llm, messages + [format_prompt])
 
             try:
                 content = str(json_response.content).strip()
@@ -245,7 +266,9 @@ def agent_node(state: AgentState):
                     f"Твой JSON не прошел валидацию. Ошибка: {error}. "
                     "Пожалуйста, выдай ТОЛЬКО валидный JSON без лишнего текста."
                 )
-                retry_response = llm.invoke(messages + [HumanMessage(content=error_message)])
+                retry_response = invoke_llm(
+                    llm, messages + [HumanMessage(content=error_message)]
+                )
                 response = AIMessage(content=retry_response.content)
 
     return {"messages": [response]}

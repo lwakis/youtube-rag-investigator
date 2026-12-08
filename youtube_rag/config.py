@@ -60,6 +60,10 @@ LLM_MODEL = os.getenv("LM_STUDIO_MODEL", "mi/qwen3-4b")
 LLM_BASE_URL = os.getenv("LM_STUDIO_BASE_URL", "http://localhost:1234/v1")
 LLM_API_KEY = os.getenv("LM_STUDIO_API_KEY", "lm-studio")
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0"))
+# Таймаут одного запроса и число повторов при сетевых сбоях. Connect-таймаут
+# внутри openai всё равно 5 с; 180 с покрывают загрузку модели и генерацию.
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "180"))
+LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "2"))
 
 # --- Векторное хранилище ---
 CHROMA_DIR = str(_path(os.getenv("CHROMA_DIR", "chroma_db")))
