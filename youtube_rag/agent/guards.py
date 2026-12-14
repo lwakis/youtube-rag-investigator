@@ -10,6 +10,15 @@ from collections.abc import Sequence
 from langchain_core.messages import AIMessage, BaseMessage
 
 VIDEO_ID_PATTERN = re.compile(r"ID:\s*([a-zA-Z0-9_-]{11})")
+TIMESTAMP_PATTERN = re.compile(r"\b\d{1,2}:[0-5]\d(?::[0-5]\d)?\b")
+SENTENCE_SPLIT_PATTERN = re.compile(r"(?<=[.!?])\s+")
+
+# «Сравни», «compare», «A vs B» — запросы, для которых одного видео мало.
+# «Отличаются» сюда не входит: разницу понятий часто объясняют в одном ролике.
+COMPARISON_PATTERN = re.compile(
+    r"сравн|\bvs\b\.?|\bversus\b|\bcompar(?:e|ison|ing)\b",
+    re.IGNORECASE,
+)
 
 
 def has_tool_call(messages: Sequence[BaseMessage], name: str) -> bool:
@@ -211,3 +220,64 @@ def first_user_content(messages: Sequence[BaseMessage]) -> str:
         if getattr(message, "type", None) == "human":
             return str(message.content)
     return str(messages[0].content) if messages else ""
+
+
+def requires_comparison(text: object) -> bool:
+    """Проверяет, просит ли пользователь сравнить два объекта.
+
+    Таким запросам нужно минимум два видео: одно редко покрывает обе стороны.
+    """
+    return bool(COMPARISON_PATTERN.search(str(text)))
+
+
+def fabricated_timestamps(
+    text: object, messages: Sequence[BaseMessage]
+) -> list[str]:
+    """Возвращает таймкоды, которых нет ни в одном фрагменте search_in_video.
+
+    Транскрипты tubescrape хранятся без таймкодов, поэтому любой формат
+    ``mm:ss`` в ответе — выдумка модели. Если же такой текст действительно
+    пришёл из фрагментов, он считается легитимным.
+    """
+    matches = TIMESTAMP_PATTERN.findall(str(text))
+    if not matches:
+        return []
+
+    fragments = "\n".join(
+        str(message.content)
+        for message in messages
+        if getattr(message, "name", None) == "search_in_video"
+    )
+    return [
+        match
+        for match in dict.fromkeys(matches)
+        if not re.search(rf"(?<!\d){re.escape(match)}(?!\d)", fragments)
+    ]
+
+
+def strip_fabricated_timestamps(
+    text: object, messages: Sequence[BaseMessage]
+) -> tuple[str, list[str]]:
+    """Убирает предложения с выдуманными таймкодами.
+
+    Возвращает очищенный текст и список удалённых таймкодов. Если после
+    очистки ничего не осталось, подставляет честное пояснение.
+    """
+    source = str(text)
+    fabricated = fabricated_timestamps(source, messages)
+    if not fabricated:
+        return source, []
+
+    sentences = SENTENCE_SPLIT_PATTERN.split(source)
+    kept = [
+        sentence
+        for sentence in sentences
+        if not any(timestamp in sentence for timestamp in fabricated)
+    ]
+    cleaned = " ".join(part.strip() for part in kept if part.strip()).strip()
+    if not cleaned:
+        cleaned = (
+            "В найденных фрагментах нет таймкодов, поэтому точное время "
+            "назвать невозможно."
+        )
+    return cleaned, fabricated

@@ -35,6 +35,8 @@ from youtube_rag.agent.guards import (
     last_tool_failed,
     make_tool_call_message,
     next_unindexed_video_id,
+    requires_comparison,
+    strip_fabricated_timestamps,
 )
 from youtube_rag.agent.llm import (
     LLMUnavailableError,
@@ -229,6 +231,27 @@ def _agent_node(state: AgentState):
         # Все инструменты отработали. Ответ должен соответствовать схеме
         # FinalAnswer: summary + sources.
         else:
+            # Сравнение требует двух сторон: на одном видео модель почти
+            # всегда отвечает только за первую. Добираем второе до ответа.
+            if (
+                requires_comparison(first_user_content(state["messages"]))
+                and len(indexed_video_ids(state["messages"])) < 2
+                and next_video_id
+            ):
+                print(
+                    f"   [GUARD] Для сравнения индексируем ещё видео {next_video_id}."
+                )
+                return {
+                    "messages": [
+                        make_tool_call_message(
+                            name="index_video",
+                            args={"video_id": next_video_id},
+                            call_id="forced_index_compare_001",
+                            content="Для сравнения нужно второе видео.",
+                        )
+                    ]
+                }
+
             print("   [PYDANTIC] Модель готова ответить. Запрашиваем валидный JSON.")
             format_prompt = HumanMessage(content=FINAL_FORMAT_PROMPT)
 
@@ -251,6 +274,17 @@ def _agent_node(state: AgentState):
                     filtered = filter_sources(parsed.sources, allowed_sources)
                     parsed.sources = filtered or sorted(allowed_sources)
 
+                # Транскрипты хранятся без таймкодов, поэтому «3:15-4:00» —
+                # выдумка модели. Убираем такие предложения из ответа.
+                parsed.summary, fabricated = strip_fabricated_timestamps(
+                    parsed.summary, state["messages"]
+                )
+                if fabricated:
+                    print(
+                        "   [GUARD] Убрал выдуманные таймкоды: "
+                        + ", ".join(fabricated)
+                    )
+
                 # Приводим ответ к виду, который ожидает Streamlit.
                 final_text = (
                     f"**Конспект:**\n{parsed.summary}\n\n"
@@ -269,7 +303,15 @@ def _agent_node(state: AgentState):
                 retry_response = invoke_llm(
                     llm, messages + [HumanMessage(content=error_message)]
                 )
-                response = AIMessage(content=retry_response.content)
+                retry_text, fabricated = strip_fabricated_timestamps(
+                    retry_response.content, state["messages"]
+                )
+                if fabricated:
+                    print(
+                        "   [GUARD] Убрал выдуманные таймкоды: "
+                        + ", ".join(fabricated)
+                    )
+                response = AIMessage(content=retry_text)
 
     return {"messages": [response]}
 

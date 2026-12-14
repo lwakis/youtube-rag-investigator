@@ -7,6 +7,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from youtube_rag.agent.guards import (
     extract_indexed_video_id,
     extract_video_id,
+    fabricated_timestamps,
     filter_sources,
     first_user_content,
     has_tool_call,
@@ -16,6 +17,8 @@ from youtube_rag.agent.guards import (
     last_search_in_empty,
     last_tool_failed,
     next_unindexed_video_id,
+    requires_comparison,
+    strip_fabricated_timestamps,
 )
 
 
@@ -222,3 +225,55 @@ def test_detects_empty_search_in_video():
         name="search_in_video",
     )
     assert last_search_in_empty([not_indexed]) is True
+
+
+def test_detects_comparison_requests():
+    assert requires_comparison("Найди видео про PostgreSQL и MongoDB, сравни их.") is True
+    assert requires_comparison("Compare Postgres and MongoDB") is True
+    assert requires_comparison("Postgres vs Mongo: what to choose?") is True
+
+
+def test_non_comparison_requests_are_not_forced_to_two_videos():
+    assert requires_comparison("Сделай конспект видео про Docker.") is False
+    assert requires_comparison("Чем горутины отличаются от потоков?") is False
+    assert requires_comparison("Объясни разницу между образом и контейнером.") is False
+
+
+def test_fabricated_timestamps_ignores_ones_from_fragments():
+    fragments = [
+        ToolMessage(
+            content="Найденные фрагменты (отфильтровано аналитиком):\n"
+            "В начале 1:23 объясняется образ.",
+            tool_call_id="1",
+            name="search_in_video",
+        )
+    ]
+
+    assert fabricated_timestamps("Смотри 1:23 и 3:15.", fragments) == ["3:15"]
+
+
+def test_strip_fabricated_timestamps_removes_only_bad_sentences():
+    fragments = [
+        ToolMessage(
+            content="Фрагменты (отфильтровано аналитиком):\nобраз — шаблон.",
+            tool_call_id="1",
+            name="search_in_video",
+        )
+    ]
+    text = "Образ — это шаблон. Таймкод 3:15-4:00 показывает сборку."
+
+    cleaned, removed = strip_fabricated_timestamps(text, fragments)
+
+    assert removed == ["3:15", "4:00"]
+    assert "3:15" not in cleaned
+    assert "Образ — это шаблон." in cleaned
+
+
+def test_strip_fabricated_timestamps_falls_back_to_honest_answer():
+    text = "Таймкод 5:00 объясняет всё."
+
+    cleaned, removed = strip_fabricated_timestamps(text, [])
+
+    assert removed == ["5:00"]
+    assert "таймкод" in cleaned.lower()
+    assert "5:00" not in cleaned

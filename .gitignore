@@ -21,6 +21,12 @@ cookies*.txt
 agent_memory.db
 agent_memory.db-shm
 agent_memory.db-wal
+eval_memory.db
+eval_memory.db-shm
+eval_memory.db-wal
+
+# Evaluation reports
+/eval_results/
 
 # Local model artifacts and caches
 /models/
