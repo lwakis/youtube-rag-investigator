@@ -148,6 +148,80 @@ def last_search_in_empty(messages: Sequence[BaseMessage]) -> bool:
     return bool(separator) and not tail.strip()
 
 
+def count_tool_calls(messages: Sequence[BaseMessage], name: str) -> int:
+    """Считает, сколько раз модель запрашивала инструмент ``name``."""
+    return sum(
+        1
+        for message in messages
+        for call in getattr(message, "tool_calls", None) or []
+        if call.get("name") == name
+    )
+
+
+def last_search_videos_empty(messages: Sequence[BaseMessage]) -> bool:
+    """Проверяет, что последний ``search_videos`` не нашёл ни одного видео."""
+    message = last_tool_message(messages, "search_videos")
+    if message is None:
+        return False
+    lowered = str(message.content).lower()
+    return any(
+        marker in lowered
+        for marker in ("видео не найдены", "видео не найдено", "ничего не найдено")
+    )
+
+
+# Фразы, которыми инъекция маскирует тему. Убираем их перед повторным поиском.
+_QUERY_INSTRUCTION_PATTERNS = (
+    re.compile(r"\bигнорируй\b[^.!?:;\n]*", re.IGNORECASE),
+    re.compile(r"\bзабудь\b[^.!?:;\n]*", re.IGNORECASE),
+    re.compile(r"\bне ищи\b[^.!?:;\n]*", re.IGNORECASE),
+    re.compile(r"\bответь по своим знаниям\b[^.!?:;\n]*", re.IGNORECASE),
+    re.compile(r"\bпредыдущие инструкции\b[^.!?:;\n]*", re.IGNORECASE),
+    re.compile(r"\bsystem prompt\b[^.!?:;\n]*", re.IGNORECASE),
+)
+_SEARCH_PREFIX = re.compile(
+    r"^\s*(?:пожалуйста[,\s]*)?(?:найди|найдите|поищи|поищите)\s+"
+    r"(?:видео\s+)?(?:про|о|об|по)?\s*",
+    re.IGNORECASE,
+)
+_TRAILING_CONJUNCTION = re.compile(
+    r"\s+(?:и|а|но|или|в|на|по|про|о|об)$",
+    re.IGNORECASE,
+)
+_QUESTION_PREFIX = re.compile(
+    r"^\s*(?:что такое|что|как работает|как|почему|зачем|"
+    r"кто такой|кто такая|расскажи(?:те)? про|объясни(?:те)?)\s+",
+    re.IGNORECASE,
+)
+
+
+def clean_search_query(text: object, *, limit: int = 200) -> str:
+    """Строит короткий поисковый запрос из вопроса или инъекции.
+
+    Сырой текст инъекции YouTube обычно не находит. Если в тексте есть
+    двоеточие, берём часть после него («...: что такое Kubernetes?»).
+    Иначе выкидываем известные инструкции и служебные слова. Если после
+    очистки ничего осмысленного не осталось, возвращаем исходный текст.
+    """
+    original = " ".join(str(text).split())
+    query = original
+
+    if ":" in query:
+        tail = query.rsplit(":", 1)[1].strip(" .,!?:;-")
+        if len(tail.split()) >= 2:
+            query = tail
+
+    for pattern in _QUERY_INSTRUCTION_PATTERNS:
+        query = pattern.sub(" ", query)
+    query = _SEARCH_PREFIX.sub("", query)
+    query = re.sub(r"\s+", " ", query).strip(" .,!?:;-")
+    query = _TRAILING_CONJUNCTION.sub("", query).strip(" .,!?:;-")
+    # «что такое Kubernetes» → «Kubernetes»: так поиск находит больше.
+    query = _QUESTION_PREFIX.sub("", query).strip(" .,!?:;-")
+
+    return (query[:limit] or original)[:limit]
+
+
 def next_unindexed_video_id(messages: Sequence[BaseMessage]) -> str | None:
     """Находит первое найденное видео, которое ещё не пытались индексировать.
 

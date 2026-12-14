@@ -31,17 +31,48 @@ def test_match_score_prefers_exact_id():
     assert match_score("qwen/qwen3.5-9b", candidate) == 0
 
 
-def test_resolve_models_finds_all_three_candidates():
-    available = ["qwen/qwen3.5-2b", "qwen/qwen3-4b", "liquid/lfm3-1.7b"]
+def test_match_score_excludes_finetuned_qwen3_4b():
+    candidate = next(item for item in CANDIDATES if item.label == "qwen3-4b")
+
+    assert match_score("mi/qwen3-4b@q4_k_m", candidate) == 0
+    assert match_score("qwen/qwen3-4b", candidate) == 100
+
+
+def test_resolve_models_finds_all_four_candidates():
+    available = [
+        "qwen/qwen3.5-2b",
+        "qwen/qwen3-4b",
+        "qwen3.5-4b-unsloth",
+        "liquid/lfm3-1.7b",
+    ]
 
     models, missing = resolve_models(available)
 
     assert [(item.label, item.model_id) for item in models] == [
         ("qwen3.5-2b", "qwen/qwen3.5-2b"),
         ("qwen3-4b", "qwen/qwen3-4b"),
+        ("qwen3.5-4b", "qwen3.5-4b-unsloth"),
         ("lfm3-1.7b", "liquid/lfm3-1.7b"),
     ]
     assert missing == []
+
+
+def test_resolve_models_ignores_finetuned_qwen3_4b():
+    models, missing = resolve_models(
+        ["mi/qwen3-4b@q4_k_m", "qwen/qwen3-4b"],
+        only_labels=["qwen3-4b"],
+    )
+
+    assert models == [ResolvedModel("qwen3-4b", "qwen/qwen3-4b")]
+    assert missing == []
+
+    models, missing = resolve_models(
+        ["mi/qwen3-4b@q4_k_m"],
+        only_labels=["qwen3-4b"],
+    )
+
+    assert models == []
+    assert [item.label for item in missing] == ["qwen3-4b"]
 
 
 def test_resolve_models_reports_missing_and_only_filter():
@@ -53,7 +84,11 @@ def test_resolve_models_reports_missing_and_only_filter():
     models, missing = resolve_models(["qwen/qwen3-4b"])
 
     assert [item.label for item in models] == ["qwen3-4b"]
-    assert [item.label for item in missing] == ["qwen3.5-2b", "lfm3-1.7b"]
+    assert [item.label for item in missing] == [
+        "qwen3.5-2b",
+        "qwen3.5-4b",
+        "lfm3-1.7b",
+    ]
 
 
 def test_resolve_models_fallback_for_dry_run():

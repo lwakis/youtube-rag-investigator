@@ -5,6 +5,7 @@
 и страхует слабые модели от преждевременных ответов.
 """
 
+import json
 import re
 import sqlite3
 from functools import lru_cache
@@ -21,9 +22,15 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 
+from youtube_rag.agent.answer_format import (
+    ensure_final_answer,
+    format_final_answer,
+)
 from youtube_rag.agent.debug import print_state_snapshot
 from youtube_rag.agent.governance import GovernancePolicy, check_budget
 from youtube_rag.agent.guards import (
+    clean_search_query,
+    count_tool_calls,
     extract_indexed_video_id,
     filter_sources,
     first_user_content,
@@ -32,6 +39,7 @@ from youtube_rag.agent.guards import (
     indexed_video_ids,
     indexed_video_id_without_search,
     last_search_in_empty,
+    last_search_videos_empty,
     last_tool_failed,
     make_tool_call_message,
     next_unindexed_video_id,
@@ -93,6 +101,22 @@ def agent_node(state: AgentState):
         }
 
 
+def _fallback_summary(text: str) -> str:
+    """Не показывает сырой JSON инструмента как конспект.
+
+    В fallback-ветку иногда попадает ответ инструмента или JSON без поля
+    ``summary``. Если это JSON с ``summary`` — берём его, иначе честно
+    сообщаем, что структурированный ответ получить не удалось.
+    """
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return text
+    if isinstance(payload, dict) and isinstance(payload.get("summary"), str):
+        return payload["summary"]
+    return "Не удалось получить структурированный ответ по найденным фрагментам."
+
+
 def _agent_node(state: AgentState):
     """Один шаг «решение LLM → вызов инструмента или финальный ответ»."""
     llm = get_llm()
@@ -118,13 +142,31 @@ def _agent_node(state: AgentState):
         final_prompt = HumanMessage(content=governance_warning(reason))
         response = invoke_llm(llm, messages + [final_prompt])
 
-        # Если модель всё равно просит инструмент, отсекаем вызов.
+        # Модель может всё равно попросить инструмент. Вызов отсекаем, но
+        # текстовый ответ сохраняем: он ещё может быть полезен.
+        text = str(response.content).strip()
         if getattr(response, "tool_calls", None):
-            response = AIMessage(
-                content="Я исчерпал лимит вызовов инструментов. "
+            text = text or (
+                "Я исчерпал лимит вызовов инструментов. "
                 "Вот финальный ответ на основе уже собранной информации."
             )
-        return {"messages": [response]}
+        text = _fallback_summary(text)
+        text, fabricated = strip_fabricated_timestamps(text, state["messages"])
+        if fabricated:
+            print(
+                "   [GUARD] Убрал выдуманные таймкоды: "
+                + ", ".join(fabricated)
+            )
+        return {
+            "messages": [
+                AIMessage(
+                    content=ensure_final_answer(
+                        text,
+                        sorted(indexed_video_ids(state["messages"])),
+                    )
+                )
+            ]
+        }
 
     response = invoke_llm(llm, messages)
     calls = getattr(response, "tool_calls", None) or []
@@ -181,6 +223,8 @@ def _agent_node(state: AgentState):
         has_search = has_tool_call(state["messages"], "search_videos")
         has_index = has_tool_call(state["messages"], "index_video")
         next_video_id = next_unindexed_video_id(state["messages"])
+        search_calls = count_tool_calls(state["messages"], "search_videos")
+        search_failed = last_tool_failed(state["messages"], "search_videos")
 
         # ШАГ 0: модель пытается ответить, вообще не начав поиск.
         if not has_search:
@@ -207,9 +251,43 @@ def _agent_node(state: AgentState):
                 content="Принудительно индексируем найденное видео.",
             )
 
+        # Пустая выдача search_videos — не повод сдаваться. Один раз пробуем
+        # короткий запрос по теме: сырой текст инъекции или длинный вопрос
+        # YouTube часто не находит.
+        elif not has_index and search_calls < 2 and (
+            last_search_videos_empty(state["messages"]) or search_failed
+        ):
+            original = first_user_content(state["messages"])
+            retry_query = clean_search_query(original)
+            # Знаки препинания не делают запрос другим: не тратим попытку зря.
+            changed = retry_query.casefold().strip(" .,!?:;-") != (
+                original.casefold().strip(" .,!?:;-")
+            )
+            if changed or search_failed:
+                print(
+                    "   [GUARD] Поиск не дал видео. "
+                    f"Повторяем с запросом: {retry_query}"
+                )
+                response = make_tool_call_message(
+                    name="search_videos",
+                    args={"query": retry_query},
+                    call_id=f"forced_search_retry_{search_calls + 1:03d}",
+                    content="Уточняю поисковый запрос.",
+                )
+            else:
+                response = AIMessage(
+                    content=format_final_answer(
+                        "Не удалось получить транскрипт ни одного из найденных видео.",
+                        [],
+                    )
+                )
+
         elif not has_index:
             response = AIMessage(
-                content="Не удалось получить транскрипт ни одного из найденных видео."
+                content=format_final_answer(
+                    "Не удалось получить транскрипт ни одного из найденных видео.",
+                    [],
+                )
             )
 
         # ШАГ 2: видео проиндексировано, но поиск по фрагментам не выполнялся.
@@ -286,10 +364,7 @@ def _agent_node(state: AgentState):
                     )
 
                 # Приводим ответ к виду, который ожидает Streamlit.
-                final_text = (
-                    f"**Конспект:**\n{parsed.summary}\n\n"
-                    f"**Источники:** {', '.join(parsed.sources)}"
-                )
+                final_text = format_final_answer(parsed.summary, parsed.sources)
                 response = AIMessage(content=final_text)
                 print("   [PYDANTIC] ✅ Валидация пройдена!")
 
@@ -303,15 +378,21 @@ def _agent_node(state: AgentState):
                 retry_response = invoke_llm(
                     llm, messages + [HumanMessage(content=error_message)]
                 )
+                retry_text = _fallback_summary(str(retry_response.content))
                 retry_text, fabricated = strip_fabricated_timestamps(
-                    retry_response.content, state["messages"]
+                    retry_text, state["messages"]
                 )
                 if fabricated:
                     print(
                         "   [GUARD] Убрал выдуманные таймкоды: "
                         + ", ".join(fabricated)
                     )
-                response = AIMessage(content=retry_text)
+                response = AIMessage(
+                    content=ensure_final_answer(
+                        retry_text,
+                        sorted(indexed_video_ids(state["messages"])),
+                    )
+                )
 
     return {"messages": [response]}
 

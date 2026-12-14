@@ -60,6 +60,8 @@ class Candidate:
     label: str
     hints: tuple[str, ...]
     fallback: str
+    # Подстроки, которые нельзя выбирать: например, дообученную 4B.
+    exclude: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -310,17 +312,25 @@ class ResourceMonitor:
 
 
 
-# Порядок важен: 2B, 4B, LFM3 — как в постановке эксперимента.
+# Порядок важен: 2B, базовая 4B, 4B из Qwen3.5, LFM3.
+# Дообученную mi/qwen3-4b в сравнение не берём: она уже стоит в проде,
+# а здесь нужны базовые модели и Qwen3.5.
 CANDIDATES = (
     Candidate(
         label="qwen3.5-2b",
         hints=("qwen3.5-2b", "qwen3_5-2b", "qwen35-2b"),
-        fallback="qwen3.5-2b",
+        fallback="qwen_qwen3.5-2b",
     ),
     Candidate(
         label="qwen3-4b",
-        hints=("qwen3-4b", "qwen3_4b"),
-        fallback="qwen3-4b",
+        hints=("qwen/qwen3-4b", "qwen3-4b", "qwen3_4b"),
+        fallback="qwen/qwen3-4b",
+        exclude=("mi/",),
+    ),
+    Candidate(
+        label="qwen3.5-4b",
+        hints=("qwen3.5-4b", "qwen3_5-4b", "qwen35-4b"),
+        fallback="qwen3.5-4b-unsloth",
     ),
     Candidate(
         label="lfm3-1.7b",
@@ -337,6 +347,10 @@ def compact(value: str) -> str:
 
 def match_score(model_id: str, candidate: Candidate) -> int:
     """Сравнивает ID из LM Studio с подсказками кандидата."""
+    lowered = model_id.lower()
+    if any(marker.lower() in lowered for marker in candidate.exclude):
+        return 0
+
     model_key = compact(model_id)
     best = 0
     for hint in candidate.hints:

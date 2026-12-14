@@ -21,14 +21,12 @@ from typing import Any, Sequence
 
 from langchain_core.messages import BaseMessage
 
+from youtube_rag.agent.answer_format import SOURCES_MARKER, SUMMARY_MARKER
 from youtube_rag.agent.guards import indexed_video_ids
 from youtube_rag.config import PROJECT_ROOT
 
 DEFAULT_SCENARIOS_PATH = PROJECT_ROOT / "data" / "eval_scenarios.jsonl"
 DEFAULT_RESULTS_DIR = PROJECT_ROOT / "eval_results"
-
-SUMMARY_MARKER = "**Конспект:**"
-SOURCES_MARKER = "**Источники:**"
 
 SOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
 CYRILLIC_PATTERN = re.compile(r"[\u0400-\u04FF]")
