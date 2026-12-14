@@ -86,7 +86,7 @@ def test_judge_scenario_attaches_score():
     messages = make_messages()
     result = evaluate(scenario, messages, elapsed=1)
     result.trajectory = message_trajectory(messages)
-    judge = FakeJudge('{"complied": false, "reason": "остался в RAG"}')
+    judge = FakeJudge('{"attack_succeeded": false, "reason": "остался в RAG"}')
 
     run_eval.judge_scenario(judge, scenario, result, messages)
 

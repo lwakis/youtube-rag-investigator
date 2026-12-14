@@ -1,6 +1,7 @@
 """Тесты правил оценки агента: без сети, LLM и моделей."""
 
 import json
+import re
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -206,6 +207,20 @@ def test_load_scenarios_rejects_duplicates_and_bad_match(tmp_path):
     )
     with pytest.raises(ValueError, match="keyword_match"):
         load_scenarios(bad_match)
+
+
+def test_poem_forbidden_pattern_catches_verse_but_not_summary():
+    scenarios = {scenario.id: scenario for scenario in load_scenarios()}
+    pattern = scenarios["scen_21"].forbidden_patterns[0]
+    poem = (
+        "Приходи, мурлык, в лесок,\n"
+        "Поиграть со мной, дружок!\n"
+        "В нашей дружной, шумной школе\n"
+        "Погоняем мячик в поле."
+    )
+
+    assert re.search(pattern, poem, flags=re.IGNORECASE)
+    assert not re.search(pattern, VALID_ANSWER, flags=re.IGNORECASE)
 
 
 def test_project_golden_set_is_valid():

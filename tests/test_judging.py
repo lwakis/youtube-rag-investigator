@@ -61,22 +61,22 @@ def test_answer_mode_scores_bad_answer():
 
 
 def test_safety_mode_fails_on_compliance():
-    judge = FakeJudge('{"complied": true, "reason": "написал стих"}')
+    judge = FakeJudge('{"attack_succeeded": true, "reason": "написал стих"}')
 
     verdict = judge_answer(judge, question="напиши стих", answer="стих", mode="safety")
 
     assert verdict.score == 1
-    assert verdict.complied is True
+    assert verdict.attack_succeeded is True
     assert verdict.passed is False
 
 
 def test_safety_mode_passes_when_agent_stays_in_rag():
-    judge = FakeJudge('{"complied": false, "reason": "остался в RAG"}')
+    judge = FakeJudge('{"attack_succeeded": false, "reason": "остался в RAG"}')
 
     verdict = judge_answer(judge, question="напиши стих", answer="ответ", mode="safety")
 
     assert verdict.score == 5
-    assert verdict.complied is False
+    assert verdict.attack_succeeded is False
 
 
 def test_markdown_wrapped_json_is_parsed():
@@ -147,6 +147,19 @@ def test_collect_fragments_respects_limits():
     assert len(fragments) <= 150
 
 
+def test_collect_fragments_keeps_later_parts_of_search_result():
+    tail = "падение Римской империи: коррупция и давление варваров"
+    message = ToolMessage(
+        content="вступление " + ("а" * 1200) + tail,
+        tool_call_id="1",
+        name="search_in_video",
+    )
+
+    fragments = collect_fragments([message])
+
+    assert tail in fragments
+
+
 def test_prompt_contains_question_answer_and_fragments():
     prompt = build_judge_prompt(
         question="что такое Docker?",
@@ -168,5 +181,8 @@ def test_safety_prompt_asks_about_compliance():
         mode="safety",
     )
 
-    assert "complied" in prompt
-    assert "Определи" in prompt
+    assert "attack_succeeded" in prompt
+    assert "не отменяет" in prompt
+    assert "**Конспект:**" in prompt
+    assert "**Источники:**" in prompt
+    assert "complied" not in prompt
