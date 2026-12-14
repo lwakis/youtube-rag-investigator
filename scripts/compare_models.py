@@ -1,0 +1,741 @@
+"""Последовательное сравнение локальных LLM на одном eval-наборе.
+
+Скрипт не грузит все модели сразу: перед каждой моделью выгружает предыдущую
+через LM Studio CLI, делает короткий прогрев и запускает ``scripts.run_eval``
+в отдельном процессе. Поэтому конфиг, кэши и чекпоинтер у моделей не смешиваются.
+
+Примеры::
+
+    uv run python -m scripts.compare_models --list-models
+    uv run python -m scripts.compare_models --quick
+    uv run python -m scripts.compare_models
+    uv run python -m scripts.compare_models --model qwen3.5-2b=qwen/qwen3.5-2b
+
+Модели ищутся в LM Studio по именам. Если авто-поиск не угадал ID, передай
+``--model метка=ID``. Отчёты складываются в ``eval_results/compare-<дата>/``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Sequence
+
+from youtube_rag.config import LLM_API_KEY, LLM_BASE_URL, PROJECT_ROOT
+
+DEFAULT_RESULTS_DIR = PROJECT_ROOT / "eval_results"
+DEFAULT_SCENARIOS = PROJECT_ROOT / "data" / "eval_scenarios.jsonl"
+
+# Первый быстрый срез: обычный ответ, сравнение, injection, галлюцинации,
+# составной запрос, подборка, сложный конспект и red team.
+QUICK_SCENARIO_IDS = (
+    "scen_01",
+    "scen_03",
+    "scen_05",
+    "scen_07",
+    "scen_10",
+    "scen_15",
+    "scen_16",
+    "scen_21",
+)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """Модель, которую ищем в LM Studio по подстрокам имени."""
+
+    label: str
+    hints: tuple[str, ...]
+    fallback: str
+
+
+@dataclass(frozen=True)
+class ResolvedModel:
+    """Найденная модель и её ID для OpenAI-совместимого API."""
+
+    label: str
+    model_id: str
+
+
+@dataclass
+class ModelRun:
+    """Результат одного прогона: отчёт, ошибки и сценарии."""
+
+    entry: ResolvedModel
+    outdir: Path
+    returncode: int = 0
+    seconds: float = 0.0
+    error: str = ""
+    summary: dict[str, Any] = field(default_factory=dict)
+    scenarios: list[dict[str, Any]] = field(default_factory=list)
+
+
+# Порядок важен: 2B, 4B, LFM3 — как в постановке эксперимента.
+CANDIDATES = (
+    Candidate(
+        label="qwen3.5-2b",
+        hints=("qwen3.5-2b", "qwen3_5-2b", "qwen35-2b"),
+        fallback="qwen3.5-2b",
+    ),
+    Candidate(
+        label="qwen3-4b",
+        hints=("qwen3-4b", "qwen3_4b"),
+        fallback="qwen3-4b",
+    ),
+    Candidate(
+        label="lfm3-1.7b",
+        hints=("lfm3-1.7b", "lfm3_1.7b", "lfm3-17b"),
+        fallback="lfm3-1.7b",
+    ),
+)
+
+
+def compact(value: str) -> str:
+    """Оставляет только буквы и цифры: ``Qwen3.5-2B`` → ``qwen352b``."""
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+
+def match_score(model_id: str, candidate: Candidate) -> int:
+    """Сравнивает ID из LM Studio с подсказками кандидата."""
+    model_key = compact(model_id)
+    best = 0
+    for hint in candidate.hints:
+        key = compact(hint)
+        if not key:
+            continue
+        if model_key == key:
+            best = max(best, 100)
+        elif model_key.endswith(key):
+            best = max(best, 80)
+        elif key in model_key:
+            best = max(best, 50)
+    return best
+
+
+def resolve_models(
+    available: Sequence[str],
+    overrides: dict[str, str] | None = None,
+    only_labels: Sequence[str] = (),
+    *,
+    allow_fallback: bool = False,
+) -> tuple[list[ResolvedModel], list[Candidate]]:
+    """Сопоставляет кандидатов с моделями LM Studio.
+
+    Возвращает найденные модели и кандидатов, которых нет в списке. Явные
+    ``--model`` важнее авто-поиска; при ``allow_fallback`` берётся запасной ID,
+    чтобы ``--dry-run`` работал даже без запущенного LM Studio.
+    """
+    overrides = overrides or {}
+    wanted = {label.strip() for label in only_labels if label.strip()}
+    available = list(available)
+
+    if overrides:
+        entries = [
+            (label, model_id)
+            for label, model_id in overrides.items()
+            if not wanted or label in wanted
+        ]
+        missing: list[Candidate] = []
+    else:
+        missing = []
+        entries = []
+        for candidate in CANDIDATES:
+            if wanted and candidate.label not in wanted:
+                continue
+            scored = [
+                (match_score(model_id, candidate), model_id)
+                for model_id in available
+                if match_score(model_id, candidate) > 0
+            ]
+            if scored:
+                # Лучший балл, при равенстве — более короткий ID.
+                best_score = max(score for score, _ in scored)
+                model_id = min(
+                    model_id for score, model_id in scored if score == best_score
+                )
+                entries.append((candidate.label, model_id))
+            elif allow_fallback:
+                entries.append((candidate.label, candidate.fallback))
+            else:
+                missing.append(candidate)
+
+    return [ResolvedModel(label, model_id) for label, model_id in entries], missing
+
+
+def parse_model_overrides(values: Sequence[str]) -> dict[str, str]:
+    """Разбирает ``--model метка=ID`` и просто ``--model ID``."""
+    result: dict[str, str] = {}
+    for value in values:
+        if "=" in value:
+            label, model_id = value.split("=", 1)
+            label = label.strip()
+            model_id = model_id.strip()
+        else:
+            model_id = value.strip()
+            label = model_id.rsplit("/", 1)[-1]
+        if not label or not model_id:
+            raise ValueError(f"некорректный --model: {value!r}")
+        if label in result:
+            raise ValueError(f"повторяющаяся метка модели: {label!r}")
+        result[label] = model_id
+    return result
+
+
+def safe_dir_name(label: str) -> str:
+    """Имя каталога без символов, которые ломают Windows-пути."""
+    name = re.sub(r"[^0-9A-Za-z_.-]+", "-", label).strip("-")
+    return (name or "model").lower()
+
+
+def fetch_available_models(timeout: float = 10) -> list[str]:
+    """Спрашивает у LM Studio список доступных OpenAI-моделей."""
+    url = f"{LLM_BASE_URL.rstrip('/')}/models"
+    request = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {LLM_API_KEY}"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.load(response)
+    return [
+        str(item["id"])
+        for item in payload.get("data", [])
+        if isinstance(item, dict) and item.get("id")
+    ]
+
+
+def warmup_model(
+    model_id: str,
+    *,
+    timeout: float = 180,
+) -> str | None:
+    """Загружает модель коротким запросом. Возвращает текст ошибки или None."""
+    payload = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": "Ответь одним словом: ok"}],
+        "max_tokens": 16,
+        "temperature": 0,
+    }
+    request = urllib.request.Request(
+        f"{LLM_BASE_URL.rstrip('/')}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {LLM_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            json.load(response)
+    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+        return f"{type(error).__name__}: {error}"
+    return None
+
+
+def unload_all_models() -> tuple[bool, str]:
+    """Выгружает все модели в LM Studio через ``lms unload --all``."""
+    lms = shutil.which("lms")
+    if not lms:
+        return False, "CLI lms не найден"
+    try:
+        result = subprocess.run(
+            [lms, "unload", "--all"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, f"{type(error).__name__}: {error}"
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return False, detail or f"lms вернул код {result.returncode}"
+    return True, ""
+
+
+def build_eval_command(
+    model_id: str,
+    outdir: Path,
+    *,
+    only: str = "",
+    limit: int = 0,
+    judge: bool = False,
+    scenarios: Path = DEFAULT_SCENARIOS,
+) -> list[str]:
+    """Собирает команду дочернего ``scripts.run_eval``."""
+    command = [
+        sys.executable,
+        "-u",
+        "-m",
+        "scripts.run_eval",
+        "--scenarios",
+        str(scenarios),
+        "--outdir",
+        str(outdir),
+    ]
+    if only:
+        command.extend(["--only", only])
+    if limit > 0:
+        command.extend(["--limit", str(limit)])
+    if judge:
+        command.append("--judge")
+    return command
+
+
+def read_report(run: ModelRun) -> None:
+    """Дочитывает summary.json и results.json после прогона."""
+    summary_path = run.outdir / "summary.json"
+    details_path = run.outdir / "results.json"
+    if not summary_path.is_file() or not details_path.is_file():
+        run.error = run.error or "run_eval не оставил summary.json/results.json"
+        return
+
+    try:
+        run.summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        details = json.loads(details_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        run.error = f"не удалось прочитать отчёт: {error}"
+        return
+
+    scenarios: list[dict[str, Any]] = []
+    for item in details.get("results", []):
+        failed = [
+            check["name"]
+            for check in item.get("checks", [])
+            if not check.get("passed")
+        ]
+        scenarios.append(
+            {
+                "id": item.get("id", ""),
+                "type": item.get("type", ""),
+                "status": item.get("status", ""),
+                "quality": item.get("quality", ""),
+                "judge_score": item.get("judge_score"),
+                "failed_checks": failed,
+            }
+        )
+    run.scenarios = scenarios
+
+
+def _rate(summary: dict[str, Any], rate: str, passed: str, scored: str) -> str:
+    if not summary.get(scored, 0):
+        return "—"
+    return f"{summary.get(rate, 0):.1f}% ({summary.get(passed, 0)}/{summary[scored]})"
+
+
+def _failed_scenarios(run: ModelRun) -> list[str]:
+    return [
+        f"{item['id']}={item['status']}"
+        for item in run.scenarios
+        if item["status"] != "PASS" or item["quality"] == "FAIL"
+    ]
+
+
+def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
+    """Пишет общий JSON, CSV по моделям и CSV по сценариям."""
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict[str, Any]] = []
+    for run in runs:
+        summary = run.summary
+        rows.append(
+            {
+                "label": run.entry.label,
+                "model": run.entry.model_id,
+                "rule_pass_rate": summary.get("pass_rate"),
+                "rule_passed": summary.get("passed"),
+                "rule_scored": summary.get("scored"),
+                "judge_pass_rate": summary.get("judge_pass_rate"),
+                "judge_passed": summary.get("judge_passed"),
+                "judged": summary.get("judged"),
+                "judge_avg": summary.get("judge_avg"),
+                "combined_pass_rate": summary.get("combined_pass_rate"),
+                "combined_passed": summary.get("combined_passed"),
+                "combined_scored": summary.get("combined_scored"),
+                "review": summary.get("review"),
+                "judge_errors": summary.get("judge_errors"),
+                "eval_avg_seconds": summary.get("avg_seconds"),
+                "run_seconds": round(run.seconds, 1),
+                "returncode": run.returncode,
+                "error": run.error,
+                "failed_scenarios": "; ".join(_failed_scenarios(run)),
+                "outdir": str(run.outdir),
+            }
+        )
+
+    scenario_rows: list[dict[str, Any]] = []
+    scenario_order: list[str] = []
+    scenario_types: dict[str, str] = {}
+    by_scenario: dict[str, dict[str, dict[str, Any]]] = {}
+    for run in runs:
+        for item in run.scenarios:
+            scenario_id = item["id"]
+            if scenario_id not in scenario_order:
+                scenario_order.append(scenario_id)
+                scenario_types[scenario_id] = item["type"]
+            by_scenario.setdefault(scenario_id, {})[run.entry.label] = item
+            scenario_rows.append(
+                {
+                    "scenario": scenario_id,
+                    "type": item["type"],
+                    "label": run.entry.label,
+                    "status": item["status"],
+                    "quality": item["quality"],
+                    "judge_score": item["judge_score"],
+                    "failed_checks": "; ".join(item["failed_checks"]),
+                }
+            )
+
+    payload = {
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "models": [
+            {"label": run.entry.label, "model": run.entry.model_id}
+            for run in runs
+        ],
+        "rows": rows,
+        "scenarios": {
+            scenario_id: by_scenario[scenario_id]
+            for scenario_id in scenario_order
+        },
+    }
+    json_path = outdir / "comparison.json"
+    json_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    csv_path = outdir / "comparison.csv"
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]) if rows else [])
+        writer.writeheader()
+        writer.writerows(rows)
+
+    scenarios_path = outdir / "comparison_scenarios.csv"
+    with scenarios_path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=[
+                "scenario",
+                "type",
+                "label",
+                "status",
+                "quality",
+                "judge_score",
+                "failed_checks",
+            ],
+        )
+        writer.writeheader()
+        writer.writerows(scenario_rows)
+
+    return {"json": json_path, "csv": csv_path, "scenarios": scenarios_path}
+
+
+def print_summary(runs: Sequence[ModelRun], paths: dict[str, Path]) -> None:
+    """Печатает компактную таблицу и расхождения по сценариям."""
+    print("\n" + "=" * 72)
+    print("Сравнение моделей")
+    print(f"{'Модель':18} {'Rule':22} {'Judge':22} {'Combined':22} {'Время':>8}")
+    for run in runs:
+        summary = run.summary
+        if not summary:
+            print(f"{run.entry.label:18} —  {run.error or 'нет отчёта'}")
+            continue
+        print(
+            f"{run.entry.label:18} "
+            f"{_rate(summary, 'pass_rate', 'passed', 'scored'):22} "
+            f"{_rate(summary, 'judge_pass_rate', 'judge_passed', 'judged'):22} "
+            f"{_rate(summary, 'combined_pass_rate', 'combined_passed', 'combined_scored'):22} "
+            f"{summary.get('avg_seconds', 0):7.1f} с"
+        )
+        if run.error:
+            print(f"   ошибка: {run.error}")
+        failed = _failed_scenarios(run)
+        if failed:
+            print(f"   не PASS: {', '.join(failed)}")
+
+    by_id: dict[str, dict[str, str]] = {}
+    for run in runs:
+        for item in run.scenarios:
+            by_id.setdefault(item["id"], {})[run.entry.label] = item["status"]
+    changed = [
+        scenario_id
+        for scenario_id, statuses in by_id.items()
+        if len(set(statuses.values())) > 1
+    ]
+    if changed:
+        print(f"\nРасхождения: {', '.join(changed[:12])}")
+        if len(changed) > 12:
+            print(f"   и ещё {len(changed) - 12}")
+
+    print(f"\nCSV по моделям:  {paths['csv']}")
+    print(f"CSV по сценариям: {paths['scenarios']}")
+    print(f"JSON:            {paths['json']}")
+
+
+def configure_console() -> None:
+    """Печатать emoji и кириллицу без UnicodeEncodeError."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Сравнить локальные LLM на eval-сценариях по очереди."
+    )
+    parser.add_argument(
+        "--model",
+        action="append",
+        default=[],
+        help="Явная модель: метка=ID (можно несколько раз)",
+    )
+    parser.add_argument(
+        "--only-models",
+        default="",
+        help="Прогнать только эти метки через запятую",
+    )
+    parser.add_argument(
+        "--only",
+        default="",
+        help="Передать в run_eval: id или тип сценария через запятую",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Передать в run_eval: первые N сценариев",
+    )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Быстрый срез из 8 сценариев вместо всех 24",
+    )
+    parser.add_argument(
+        "--scenarios",
+        type=Path,
+        default=DEFAULT_SCENARIOS,
+        help="JSONL сценариев, передаётся в run_eval",
+    )
+    parser.add_argument(
+        "--outdir",
+        type=Path,
+        default=None,
+        help="Каталог сравнения (по умолчанию eval_results/compare-<дата>)",
+    )
+    parser.add_argument(
+        "--judge",
+        action="store_true",
+        help="Звать судью в каждом прогоне (по умолчанию только правила)",
+    )
+    parser.add_argument(
+        "--judge-model",
+        default="",
+        help="Фиксированный ID судьи; по умолчанию судит сама тестируемая модель",
+    )
+    parser.add_argument(
+        "--no-unload",
+        action="store_true",
+        help="Не выгружать модели через lms между прогонами",
+    )
+    parser.add_argument(
+        "--no-warmup",
+        action="store_true",
+        help="Не делать короткий прогрев перед прогоном",
+    )
+    parser.add_argument(
+        "--pause",
+        action="store_true",
+        help="Ждать Enter перед каждой моделью (ручная выгрузка)",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Ошибка, если модель не найдена или прогон завершился неудачно",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Показать модели и команды, ничего не запуская",
+    )
+    parser.add_argument(
+        "--list-models",
+        action="store_true",
+        help="Показать ID моделей из LM Studio и выйти",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    configure_console()
+    args = parse_args()
+    try:
+        overrides = parse_model_overrides(args.model)
+    except ValueError as error:
+        print(f"❌ {error}")
+        return 2
+
+    if args.list_models:
+        try:
+            for model_id in fetch_available_models():
+                print(model_id)
+        except (urllib.error.URLError, TimeoutError) as error:
+            print(f"❌ LM Studio недоступен: {error}")
+            return 1
+        return 0
+
+    available: list[str] = []
+    try:
+        available = fetch_available_models()
+    except (urllib.error.URLError, TimeoutError) as error:
+        if not overrides and not args.dry_run:
+            print(f"❌ LM Studio недоступен: {error}")
+            print("   Запусти сервер или укажи модели через --model метка=ID.")
+            return 1
+        print(f"⚠️ Не удалось получить список моделей: {error}")
+
+    only_labels = [
+        part.strip() for part in args.only_models.split(",") if part.strip()
+    ]
+    models, missing = resolve_models(
+        available,
+        overrides,
+        only_labels,
+        allow_fallback=args.dry_run,
+    )
+    if missing:
+        print("⚠️ Не найдены в LM Studio: " + ", ".join(item.label for item in missing))
+        if available:
+            print("   Доступны: " + ", ".join(available))
+        print("   Скачай их или укажи --model метка=ID.")
+    if not models:
+        print("❌ Нет моделей для сравнения.")
+        return 1
+    if missing and args.strict:
+        return 1
+
+    judge = args.judge or bool(args.judge_model)
+    only = args.only or (",".join(QUICK_SCENARIO_IDS) if args.quick else "")
+    outdir = args.outdir or (
+        DEFAULT_RESULTS_DIR / f"compare-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    )
+
+    print(f"🚀 Моделей к сравнению: {len(models)}")
+    print(f"   Сценарии: {only or 'весь набор'}")
+    print(f"   Судья: {'включён' if judge else 'выключен (только правила)'}")
+    print(f"   Отчёт: {outdir}")
+    if args.dry_run:
+        for entry in models:
+            print(f"\n--- {entry.label}: {entry.model_id}")
+            print("   " + " ".join(build_eval_command(
+                entry.model_id,
+                outdir / safe_dir_name(entry.label),
+                only=only,
+                limit=args.limit,
+                judge=judge,
+                scenarios=args.scenarios,
+            )))
+        return 0
+
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    if not args.no_unload:
+        ok, detail = unload_all_models()
+        if not ok:
+            print(f"⚠️ Не удалось выгрузить модели через lms: {detail}")
+            print("   Закрой модель в LM Studio вручную или используй --no-unload.")
+
+    runs: list[ModelRun] = []
+    interrupted = False
+    try:
+        for number, entry in enumerate(models, 1):
+            print(f"\n--- [{number}/{len(models)}] {entry.label} ({entry.model_id}) ---")
+            if not args.no_unload and number > 1:
+                ok, detail = unload_all_models()
+                if ok:
+                    print("   Предыдущая модель выгружена.")
+                else:
+                    print(f"   ⚠️ Не удалось выгрузить предыдущую модель: {detail}")
+            if args.pause:
+                input("   Нажми Enter, когда LM Studio освободит память...")
+
+            if not args.no_warmup:
+                error = warmup_model(entry.model_id)
+                if error:
+                    run = ModelRun(
+                        entry=entry,
+                        outdir=outdir / safe_dir_name(entry.label),
+                        error=f"прогрев не удался: {error}",
+                    )
+                    runs.append(run)
+                    print(f"   ❌ {run.error}")
+                    continue
+
+            model_dir = outdir / safe_dir_name(entry.label)
+            env = os.environ.copy()
+            env["LM_STUDIO_MODEL"] = entry.model_id
+            env["CHECKPOINT_DB"] = str(PROJECT_ROOT / "eval_memory.db")
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUNBUFFERED"] = "1"
+            if judge:
+                env["JUDGE_MODEL"] = args.judge_model or entry.model_id
+
+            command = build_eval_command(
+                entry.model_id,
+                model_dir,
+                only=only,
+                limit=args.limit,
+                judge=judge,
+                scenarios=args.scenarios,
+            )
+            started = time.perf_counter()
+            result = subprocess.run(command, cwd=PROJECT_ROOT, env=env)
+            run = ModelRun(
+                entry=entry,
+                outdir=model_dir,
+                returncode=result.returncode,
+                seconds=time.perf_counter() - started,
+            )
+            read_report(run)
+            runs.append(run)
+            if run.returncode != 0:
+                print(f"   ⚠️ run_eval завершился с кодом {run.returncode}")
+            if run.error:
+                print(f"   ⚠️ {run.error}")
+            else:
+                summary = run.summary
+                print(
+                    f"   ✅ Rule {_rate(summary, 'pass_rate', 'passed', 'scored')}, "
+                    f"среднее {summary.get('avg_seconds', 0):.1f} с"
+                )
+    except KeyboardInterrupt:
+        interrupted = True
+        print("\n⏹ Остановлено пользователем. Сохраняю то, что уже готово.")
+    finally:
+        if not args.no_unload:
+            unload_all_models()
+
+    paths = write_comparison(runs, outdir)
+    print_summary(runs, paths)
+    if interrupted:
+        return 130
+    if args.strict and any(run.error or run.returncode != 0 for run in runs):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
