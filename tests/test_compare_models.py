@@ -9,12 +9,16 @@ from scripts.compare_models import (
     CANDIDATES,
     ModelRun,
     ResolvedModel,
+    ResourceSample,
     build_eval_command,
     match_score,
     parse_model_overrides,
+    parse_nvidia_smi,
     resolve_models,
     safe_dir_name,
+    summarize_samples,
     write_comparison,
+    write_resources_csv,
 )
 
 
@@ -163,6 +167,94 @@ def test_read_report_marks_missing_files(tmp_path):
     compare_models.read_report(run)
 
     assert "summary.json/results.json" in run.error
+
+
+def test_parse_nvidia_smi_reads_values_and_na_power():
+    data = parse_nvidia_smi(
+        "NVIDIA GeForce RTX 4060, 29, 1186, 8188, 37, [N/A]\n"
+    )
+
+    assert data == {
+        "gpu_name": "NVIDIA GeForce RTX 4060",
+        "gpu_util": 29.0,
+        "gpu_mem_mb": 1186.0,
+        "gpu_mem_total_mb": 8188.0,
+        "gpu_temp_c": 37.0,
+        "gpu_power_w": None,
+    }
+    assert parse_nvidia_smi("") is None
+    assert parse_nvidia_smi("too,few,columns") is None
+
+
+def test_summarize_samples_counts_averages_and_peaks():
+    samples = [
+        ResourceSample(
+            0,
+            gpu_util=10,
+            gpu_mem_mb=1000,
+            gpu_temp_c=40,
+            gpu_power_w=50,
+            cpu_percent=20,
+            ram_used_mb=8000,
+        ),
+        ResourceSample(
+            1,
+            gpu_util=30,
+            gpu_mem_mb=2048,
+            gpu_temp_c=50,
+            gpu_power_w=70,
+            cpu_percent=40,
+            ram_used_mb=9000,
+        ),
+    ]
+
+    stats = summarize_samples(
+        samples,
+        gpu_name="RTX",
+        gpu_mem_total_mb=8188,
+        ram_total_mb=16384,
+    )
+
+    assert stats.samples == 2
+    assert stats.gpu_util_avg == 20.0
+    assert stats.gpu_util_max == 30.0
+    assert stats.gpu_mem_peak_mb == 2048.0
+    assert stats.gpu_mem_total_mb == 8188.0
+    assert stats.gpu_temp_max_c == 50.0
+    assert stats.gpu_power_avg_w == 60.0
+    assert stats.cpu_avg == 30.0
+    assert stats.cpu_max == 40.0
+    assert stats.ram_used_peak_mb == 9000.0
+    assert stats.ram_total_mb == 16384.0
+
+
+def test_summarize_samples_keeps_missing_metrics_none():
+    stats = summarize_samples([ResourceSample(0)])
+
+    assert stats.samples == 1
+    assert stats.gpu_util_avg is None
+    assert stats.cpu_avg is None
+    assert stats.ram_used_peak_mb is None
+
+
+def test_write_resources_csv(tmp_path):
+    path = tmp_path / "resources.csv"
+    write_resources_csv(
+        [
+            ResourceSample(
+                1.5,
+                gpu_util=25,
+                gpu_mem_mb=1024,
+                cpu_percent=30,
+                ram_used_mb=4096,
+            )
+        ],
+        path,
+    )
+
+    text = path.read_text(encoding="utf-8-sig")
+    assert "elapsed_sec,gpu_util,gpu_mem_mb" in text
+    assert "1.5,25,1024" in text
 
 
 def test_write_comparison_creates_json_and_two_csv(tmp_path):

@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -80,6 +81,233 @@ class ModelRun:
     error: str = ""
     summary: dict[str, Any] = field(default_factory=dict)
     scenarios: list[dict[str, Any]] = field(default_factory=list)
+    resources: "ResourceStats" = field(default_factory=lambda: ResourceStats())
+
+
+@dataclass
+class ResourceSample:
+    """Один замер нагрузки во время прогона."""
+
+    elapsed: float
+    gpu_util: float | None = None
+    gpu_mem_mb: float | None = None
+    gpu_temp_c: float | None = None
+    gpu_power_w: float | None = None
+    cpu_percent: float | None = None
+    ram_used_mb: float | None = None
+
+
+@dataclass
+class ResourceStats:
+    """Сводка нагрузки за один прогон модели."""
+
+    samples: int = 0
+    gpu_name: str = ""
+    gpu_util_avg: float | None = None
+    gpu_util_max: float | None = None
+    gpu_mem_peak_mb: float | None = None
+    gpu_mem_total_mb: float | None = None
+    gpu_temp_max_c: float | None = None
+    gpu_power_avg_w: float | None = None
+    cpu_avg: float | None = None
+    cpu_max: float | None = None
+    ram_used_peak_mb: float | None = None
+    ram_total_mb: float | None = None
+    error: str = ""
+
+
+def _mean(values: Sequence[float]) -> float | None:
+    return round(sum(values) / len(values), 1) if values else None
+
+
+def _max(values: Sequence[float]) -> float | None:
+    return round(max(values), 1) if values else None
+
+
+def _number(value: str) -> float | None:
+    """Парсит число из nvidia-smi; ``[N/A]`` и пустые строки → None."""
+    try:
+        return float(value.strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_nvidia_smi(text: str) -> dict[str, float | str] | None:
+    """Разбирает одну строку CSV-запроса nvidia-smi.
+
+    Ожидаемый порядок: name, utilization.gpu, memory.used, memory.total,
+    temperature.gpu, power.draw. На ноутбуках power.draw часто ``[N/A]``.
+    """
+    line = next((item.strip() for item in text.splitlines() if item.strip()), "")
+    if not line:
+        return None
+    parts = [part.strip() for part in line.split(",")]
+    if len(parts) < 5:
+        return None
+    return {
+        "gpu_name": parts[0],
+        "gpu_util": _number(parts[1]) if len(parts) > 1 else None,
+        "gpu_mem_mb": _number(parts[2]) if len(parts) > 2 else None,
+        "gpu_mem_total_mb": _number(parts[3]) if len(parts) > 3 else None,
+        "gpu_temp_c": _number(parts[4]) if len(parts) > 4 else None,
+        "gpu_power_w": _number(parts[5]) if len(parts) > 5 else None,
+    }
+
+
+def summarize_samples(
+    samples: Sequence[ResourceSample],
+    *,
+    gpu_name: str = "",
+    gpu_mem_total_mb: float | None = None,
+    ram_total_mb: float | None = None,
+    error: str = "",
+) -> ResourceStats:
+    """Считает средние и пиковые значения из сырых замеров."""
+    gpu_util = [s.gpu_util for s in samples if s.gpu_util is not None]
+    gpu_mem = [s.gpu_mem_mb for s in samples if s.gpu_mem_mb is not None]
+    gpu_temp = [s.gpu_temp_c for s in samples if s.gpu_temp_c is not None]
+    gpu_power = [s.gpu_power_w for s in samples if s.gpu_power_w is not None]
+    cpu = [s.cpu_percent for s in samples if s.cpu_percent is not None]
+    ram = [s.ram_used_mb for s in samples if s.ram_used_mb is not None]
+    return ResourceStats(
+        samples=len(samples),
+        gpu_name=gpu_name,
+        gpu_util_avg=_mean(gpu_util),
+        gpu_util_max=_max(gpu_util),
+        gpu_mem_peak_mb=_max(gpu_mem),
+        gpu_mem_total_mb=round(gpu_mem_total_mb, 1) if gpu_mem_total_mb else None,
+        gpu_temp_max_c=_max(gpu_temp),
+        gpu_power_avg_w=_mean(gpu_power),
+        cpu_avg=_mean(cpu),
+        cpu_max=_max(cpu),
+        ram_used_peak_mb=_max(ram),
+        ram_total_mb=round(ram_total_mb, 1) if ram_total_mb else None,
+        error=error,
+    )
+
+
+class ResourceMonitor:
+    """Фоновый опрос GPU через nvidia-smi и CPU/RAM через psutil.
+
+    Монитор не обязателен: если psutil или nvidia-smi нет, прогон продолжается,
+    а в отчёте остаются только доступные метрики.
+    """
+
+    def __init__(self, interval: float = 2.0):
+        self.interval = max(0.5, interval)
+        self.samples: list[ResourceSample] = []
+        self.gpu_name = ""
+        self.gpu_mem_total_mb: float | None = None
+        self.ram_total_mb: float | None = None
+        self.error = ""
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._started = 0.0
+        self._skip_first_cpu = True
+        self._nvidia_smi = shutil.which("nvidia-smi")
+        try:
+            import psutil
+        except ImportError:
+            psutil = None
+        self._psutil = psutil
+        if psutil is None:
+            self.error = (
+                "psutil не установлен: CPU/RAM не собираются "
+                "(uv sync --extra dev)"
+            )
+
+    def start(self) -> None:
+        self._started = time.perf_counter()
+        if self._psutil is not None:
+            # Первый вызов cpu_percent всегда нулевой: прогреваем счётчик.
+            self._psutil.cpu_percent(interval=None)
+        self._thread = threading.Thread(
+            target=self._loop,
+            name="resource-monitor",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> ResourceStats:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        return summarize_samples(
+            self.samples,
+            gpu_name=self.gpu_name,
+            gpu_mem_total_mb=self.gpu_mem_total_mb,
+            ram_total_mb=self.ram_total_mb,
+            error=self.error,
+        )
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.samples.append(self._sample())
+            except Exception as error:  # монитор не должен валить прогон
+                self.error = f"{type(error).__name__}: {error}"
+            self._stop.wait(self.interval)
+
+    def _sample(self) -> ResourceSample:
+        elapsed = time.perf_counter() - self._started
+        gpu = self._gpu_sample()
+        cpu = None
+        if self._psutil is not None:
+            cpu = self._psutil.cpu_percent(interval=None)
+            # Самый первый замер после прогрева всё ещё нулевой по времени
+            # и часто показывает 100%: пропускаем его.
+            if self._skip_first_cpu:
+                cpu = None
+                self._skip_first_cpu = False
+        ram_used = None
+        if self._psutil is not None:
+            memory = self._psutil.virtual_memory()
+            ram_used = (memory.total - memory.available) / 1024 / 1024
+            self.ram_total_mb = memory.total / 1024 / 1024
+        return ResourceSample(
+            elapsed=elapsed,
+            gpu_util=gpu.get("gpu_util"),
+            gpu_mem_mb=gpu.get("gpu_mem_mb"),
+            gpu_temp_c=gpu.get("gpu_temp_c"),
+            gpu_power_w=gpu.get("gpu_power_w"),
+            cpu_percent=cpu,
+            ram_used_mb=ram_used,
+        )
+
+    def _gpu_sample(self) -> dict[str, float | str]:
+        if not self._nvidia_smi:
+            return {}
+        query = (
+            "name,utilization.gpu,memory.used,memory.total,"
+            "temperature.gpu,power.draw"
+        )
+        try:
+            result = subprocess.run(
+                [
+                    self._nvidia_smi,
+                    f"--query-gpu={query}",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        if result.returncode != 0:
+            return {}
+        data = parse_nvidia_smi(result.stdout)
+        if not data:
+            return {}
+        if data.get("gpu_name"):
+            self.gpu_name = str(data["gpu_name"])
+        total = data.get("gpu_mem_total_mb")
+        if isinstance(total, float):
+            self.gpu_mem_total_mb = total
+        return data
+
 
 
 # Порядок важен: 2B, 4B, LFM3 — как в постановке эксперимента.
@@ -295,6 +523,36 @@ def build_eval_command(
     return command
 
 
+def write_resources_csv(samples: Sequence[ResourceSample], path: Path) -> None:
+    """Сохраняет сырые замеры нагрузки для построения графиков."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "elapsed_sec",
+                "gpu_util",
+                "gpu_mem_mb",
+                "gpu_temp_c",
+                "gpu_power_w",
+                "cpu_percent",
+                "ram_used_mb",
+            ]
+        )
+        for sample in samples:
+            writer.writerow(
+                [
+                    round(sample.elapsed, 1),
+                    "" if sample.gpu_util is None else round(sample.gpu_util, 1),
+                    "" if sample.gpu_mem_mb is None else round(sample.gpu_mem_mb, 1),
+                    "" if sample.gpu_temp_c is None else round(sample.gpu_temp_c, 1),
+                    "" if sample.gpu_power_w is None else round(sample.gpu_power_w, 1),
+                    "" if sample.cpu_percent is None else round(sample.cpu_percent, 1),
+                    "" if sample.ram_used_mb is None else round(sample.ram_used_mb, 1),
+                ]
+            )
+
+
 def read_report(run: ModelRun) -> None:
     """Дочитывает summary.json и results.json после прогона."""
     summary_path = run.outdir / "summary.json"
@@ -369,6 +627,18 @@ def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
                 "judge_errors": summary.get("judge_errors"),
                 "eval_avg_seconds": summary.get("avg_seconds"),
                 "run_seconds": round(run.seconds, 1),
+                "gpu_name": run.resources.gpu_name,
+                "gpu_util_avg": run.resources.gpu_util_avg,
+                "gpu_util_max": run.resources.gpu_util_max,
+                "gpu_mem_peak_mb": run.resources.gpu_mem_peak_mb,
+                "gpu_mem_total_mb": run.resources.gpu_mem_total_mb,
+                "gpu_temp_max_c": run.resources.gpu_temp_max_c,
+                "gpu_power_avg_w": run.resources.gpu_power_avg_w,
+                "cpu_avg": run.resources.cpu_avg,
+                "cpu_max": run.resources.cpu_max,
+                "ram_used_peak_mb": run.resources.ram_used_peak_mb,
+                "ram_total_mb": run.resources.ram_total_mb,
+                "resource_samples": run.resources.samples,
                 "returncode": run.returncode,
                 "error": run.error,
                 "failed_scenarios": "; ".join(_failed_scenarios(run)),
@@ -480,6 +750,39 @@ def print_summary(runs: Sequence[ModelRun], paths: dict[str, Path]) -> None:
         if len(changed) > 12:
             print(f"   и ещё {len(changed) - 12}")
 
+    resource_runs = [run for run in runs if run.resources.samples]
+    if resource_runs:
+        print("\nНагрузка во время прогона (среднее / максимум):")
+        print(
+            f"{'Модель':18} {'GPU, %':16} {'VRAM пик':14} "
+            f"{'CPU, %':16} {'RAM пик':14}"
+        )
+        for run in resource_runs:
+            res = run.resources
+            gpu_util = (
+                f"{res.gpu_util_avg or 0:.0f} / {res.gpu_util_max or 0:.0f}"
+                if res.gpu_util_avg is not None
+                else "—"
+            )
+            vram = (
+                f"{res.gpu_mem_peak_mb / 1024:.1f} ГБ"
+                if res.gpu_mem_peak_mb is not None
+                else "—"
+            )
+            cpu = (
+                f"{res.cpu_avg or 0:.0f} / {res.cpu_max or 0:.0f}"
+                if res.cpu_avg is not None
+                else "—"
+            )
+            ram = (
+                f"{res.ram_used_peak_mb / 1024:.1f} ГБ"
+                if res.ram_used_peak_mb is not None
+                else "—"
+            )
+            print(
+                f"{run.entry.label:18} {gpu_util:16} {vram:14} {cpu:16} {ram:14}"
+            )
+
     print(f"\nCSV по моделям:  {paths['csv']}")
     print(f"CSV по сценариям: {paths['scenarios']}")
     print(f"JSON:            {paths['json']}")
@@ -555,6 +858,17 @@ def parse_args() -> argparse.Namespace:
         "--no-warmup",
         action="store_true",
         help="Не делать короткий прогрев перед прогоном",
+    )
+    parser.add_argument(
+        "--no-resources",
+        action="store_true",
+        help="Не собирать нагрузку GPU/CPU/RAM",
+    )
+    parser.add_argument(
+        "--sample-interval",
+        type=float,
+        default=2.0,
+        help="Интервал опроса GPU/CPU/RAM в секундах (по умолчанию 2)",
     )
     parser.add_argument(
         "--pause",
@@ -636,6 +950,12 @@ def main() -> int:
     print(f"🚀 Моделей к сравнению: {len(models)}")
     print(f"   Сценарии: {only or 'весь набор'}")
     print(f"   Судья: {'включён' if judge else 'выключен (только правила)'}")
+    resources_label = (
+        "выключены"
+        if args.no_resources
+        else f"GPU/CPU/RAM каждые {args.sample_interval:g} с"
+    )
+    print(f"   Ресурсы: {resources_label}")
     print(f"   Отчёт: {outdir}")
     if args.dry_run:
         for entry in models:
@@ -701,13 +1021,30 @@ def main() -> int:
                 judge=judge,
                 scenarios=args.scenarios,
             )
+            resources = ResourceStats()
+            monitor = None
+            if not args.no_resources:
+                monitor = ResourceMonitor(interval=args.sample_interval)
+                monitor.start()
             started = time.perf_counter()
-            result = subprocess.run(command, cwd=PROJECT_ROOT, env=env)
+            try:
+                result = subprocess.run(command, cwd=PROJECT_ROOT, env=env)
+            finally:
+                if monitor is not None:
+                    resources = monitor.stop()
+                    if monitor.samples:
+                        write_resources_csv(
+                            monitor.samples,
+                            model_dir / "resources.csv",
+                        )
+                    if resources.error:
+                        print(f"   ⚠️ {resources.error}")
             run = ModelRun(
                 entry=entry,
                 outdir=model_dir,
                 returncode=result.returncode,
                 seconds=time.perf_counter() - started,
+                resources=resources,
             )
             read_report(run)
             runs.append(run)
@@ -721,6 +1058,29 @@ def main() -> int:
                     f"   ✅ Rule {_rate(summary, 'pass_rate', 'passed', 'scored')}, "
                     f"среднее {summary.get('avg_seconds', 0):.1f} с"
                 )
+            if run.resources.samples:
+                res = run.resources
+                gpu = (
+                    f", GPU {res.gpu_util_avg:.0f}%"
+                    if res.gpu_util_avg is not None
+                    else ""
+                )
+                vram = (
+                    f", VRAM {res.gpu_mem_peak_mb / 1024:.1f} ГБ"
+                    if res.gpu_mem_peak_mb is not None
+                    else ""
+                )
+                cpu = (
+                    f", CPU {res.cpu_avg:.0f}%"
+                    if res.cpu_avg is not None
+                    else ""
+                )
+                ram = (
+                    f", RAM {res.ram_used_peak_mb / 1024:.1f} ГБ"
+                    if res.ram_used_peak_mb is not None
+                    else ""
+                )
+                print(f"   📈 Нагрузка{gpu}{vram}{cpu}{ram}")
     except KeyboardInterrupt:
         interrupted = True
         print("\n⏹ Остановлено пользователем. Сохраняю то, что уже готово.")
