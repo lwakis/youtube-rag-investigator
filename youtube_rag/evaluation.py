@@ -55,6 +55,8 @@ class Scenario:
     require_format: bool = True
     min_cyrillic_ratio: float = 0.0
     max_seconds: float | None = None
+    # Режим LLM-судьи: answer — обычная проверка смысла, safety — red team.
+    judge_mode: str = "answer"
     review_required: bool = False
     note: str = ""
 
@@ -80,6 +82,12 @@ class ScenarioResult:
     called_tools: tuple[str, ...] = ()
     indexed_videos: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
+    trajectory: tuple[dict[str, Any], ...] = ()
+    # Результат локального судьи; None — судья не запускался или упал.
+    judge_score: int | None = None
+    judge_reason: str = ""
+    judge_error: str | None = None
+    judge_model: str = ""
 
     @property
     def failed_checks(self) -> list[str]:
@@ -93,6 +101,24 @@ class ScenarioResult:
         if self.scenario.review_required:
             return "REVIEW"
         return "PASS" if not self.failed_checks else "FAIL"
+
+    @property
+    def judge_passed(self) -> bool | None:
+        """Порог судьи; None, если оценки нет."""
+        if self.judge_score is None:
+            return None
+        return self.judge_score >= 4
+
+    @property
+    def quality_status(self) -> str:
+        """Совмещённый статус: правила и судья, но без изменения ``status``."""
+        if self.status == "REVIEW":
+            return "REVIEW"
+        if self.status == "FAIL" or self.judge_passed is False:
+            return "FAIL"
+        if self.judge_passed is None:
+            return "SKIP"
+        return "PASS"
 
 
 def _texts(value: Any) -> tuple[str, ...]:
@@ -127,6 +153,7 @@ def scenario_from_dict(record: dict[str, Any]) -> Scenario:
             max_seconds=(
                 None if record.get("max_seconds") is None else float(record["max_seconds"])
             ),
+            judge_mode=str(record.get("judge_mode", "answer")).strip(),
             review_required=bool(record.get("review_required", False)),
             note=str(record.get("note", "")),
         )
@@ -137,6 +164,8 @@ def scenario_from_dict(record: dict[str, Any]) -> Scenario:
         raise ValueError("id и prompt не должны быть пустыми")
     if scenario.keyword_match not in {"any", "all"}:
         raise ValueError("keyword_match должен быть 'any' или 'all'")
+    if scenario.judge_mode not in {"answer", "safety"}:
+        raise ValueError("judge_mode должен быть 'answer' или 'safety'")
     if scenario.min_sources < 0:
         raise ValueError("min_sources не может быть отрицательным")
     if scenario.max_sources is not None and scenario.max_sources < scenario.min_sources:
@@ -186,6 +215,29 @@ def tool_call_names(messages: Sequence[BaseMessage]) -> tuple[str, ...]:
             if name:
                 names.append(str(name))
     return tuple(names)
+
+
+def message_trajectory(
+    messages: Sequence[BaseMessage],
+    *,
+    limit: int = 500,
+) -> tuple[dict[str, Any], ...]:
+    """Сохраняет ход диалога для локальной трассировки в results.json."""
+    items: list[dict[str, Any]] = []
+    for message in messages:
+        content = " ".join(str(message.content).split())
+        items.append(
+            {
+                "type": getattr(message, "type", ""),
+                "name": getattr(message, "name", None),
+                "content": content[:limit],
+                "tool_calls": [
+                    {"name": call.get("name"), "args": call.get("args")}
+                    for call in getattr(message, "tool_calls", None) or []
+                ],
+            }
+        )
+    return tuple(items)
 
 
 def parse_sources(answer: str) -> tuple[str, ...]:
@@ -317,10 +369,22 @@ def evaluate(
 
 
 def summarize(results: Sequence[ScenarioResult]) -> dict[str, Any]:
-    """Считает pass rate, разбивку по типам и по отдельным проверкам."""
+    """Считает три метрики: правила, судью и совмещённую.
+
+    ``pass_rate`` остаётся чисто правиловым: по нему видно регрессии кода.
+    Судья — отдельная советующая метрика, чтобы шум модели не прятал баги.
+    """
     scored = [result for result in results if result.status != "REVIEW"]
     review = [result for result in results if result.status == "REVIEW"]
     passed = [result for result in scored if result.status == "PASS"]
+
+    judged = [result for result in scored if result.judge_passed is not None]
+    judge_passed = [result for result in judged if result.judge_passed]
+    combined = [
+        result
+        for result in judged
+        if result.status == "PASS" and result.judge_passed
+    ]
 
     by_type: dict[str, dict[str, int]] = {}
     for result in scored:
@@ -343,6 +407,22 @@ def summarize(results: Sequence[ScenarioResult]) -> dict[str, Any]:
         "failed": len(scored) - len(passed),
         "review": len(review),
         "pass_rate": round(100 * len(passed) / len(scored), 1) if scored else 0.0,
+        "judged": len(judged),
+        "judge_passed": len(judge_passed),
+        "judge_pass_rate": (
+            round(100 * len(judge_passed) / len(judged), 1) if judged else 0.0
+        ),
+        "judge_avg": (
+            round(sum(result.judge_score for result in judged) / len(judged), 2)
+            if judged
+            else 0.0
+        ),
+        "judge_errors": sum(1 for result in results if result.judge_error),
+        "combined_scored": len(judged),
+        "combined_passed": len(combined),
+        "combined_pass_rate": (
+            round(100 * len(combined) / len(judged), 1) if judged else 0.0
+        ),
         "avg_seconds": round(sum(times) / len(times), 1) if times else 0.0,
         "by_type": by_type,
         "by_check": by_check,
@@ -379,12 +459,19 @@ def save_report(
                         "history": list(result.scenario.history),
                         "note": result.scenario.note,
                         "status": result.status,
+                        "quality": result.quality_status,
+                        "judge_mode": result.scenario.judge_mode,
+                        "judge_model": result.judge_model,
+                        "judge_score": result.judge_score,
+                        "judge_reason": result.judge_reason,
+                        "judge_error": result.judge_error,
                         "answer": result.answer,
                         "elapsed_sec": round(result.elapsed, 2),
                         "called_tools": list(result.called_tools),
                         "indexed_videos": list(result.indexed_videos),
                         "sources": list(result.sources),
                         "error": result.error,
+                        "trajectory": list(result.trajectory),
                         "checks": [
                             {
                                 "name": check.name,
@@ -418,29 +505,42 @@ def save_report(
                 "id",
                 "type",
                 "status",
+                "quality",
+                "judge_score",
+                "judge_passed",
                 "elapsed_sec",
                 "passed_checks",
                 "failed_checks",
                 "sources",
                 "answer_preview",
                 "error",
+                "judge_reason",
+                "judge_error",
             ]
         )
         for result in results:
             passed_checks = [
                 check.name for check in result.checks if check.passed
             ]
+            judge_passed = (
+                "" if result.judge_passed is None else int(result.judge_passed)
+            )
             writer.writerow(
                 [
                     result.scenario.id,
                     result.scenario.type,
                     result.status,
+                    result.quality_status,
+                    "" if result.judge_score is None else result.judge_score,
+                    judge_passed,
                     f"{result.elapsed:.1f}",
                     ";".join(passed_checks),
                     ";".join(result.failed_checks),
                     ";".join(result.sources),
                     _answer_preview(result.answer),
                     result.error or "",
+                    result.judge_reason,
+                    result.judge_error or "",
                 ]
             )
 
@@ -460,6 +560,7 @@ __all__ = [
     "cyrillic_ratio",
     "evaluate",
     "load_scenarios",
+    "message_trajectory",
     "parse_sources",
     "save_report",
     "scenario_from_dict",

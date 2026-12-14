@@ -65,6 +65,11 @@ LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0"))
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "180"))
 LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "2"))
 
+# --- LLM-судья для eval (полностью локально) ---
+# По умолчанию та же модель, что и агент. Можно указать вторую локальную модель,
+# не меняя остальной рантайм.
+JUDGE_MODEL = os.getenv("JUDGE_MODEL", LLM_MODEL)
+
 # --- Векторное хранилище ---
 CHROMA_DIR = str(_path(os.getenv("CHROMA_DIR", "chroma_db")))
 CHROMA_COLLECTION = os.getenv("CHROMA_COLLECTION", "youtube_transcripts")

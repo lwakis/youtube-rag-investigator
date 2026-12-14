@@ -86,6 +86,12 @@ def test_make_llm_sets_timeout_and_retries():
     assert llm.max_retries == LLM_MAX_RETRIES
 
 
+def test_make_llm_accepts_model_override():
+    llm = make_llm(model="judge-model")
+
+    assert llm.model_name == "judge-model"
+
+
 def test_agent_node_turns_llm_failure_into_message(monkeypatch):
     from youtube_rag.agent import graph
 

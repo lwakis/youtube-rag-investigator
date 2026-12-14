@@ -5,17 +5,21 @@
     uv run python -m scripts.run_eval
     uv run python -m scripts.run_eval --only normal,comparison
     uv run python -m scripts.run_eval --limit 3 --fail-under 70
+    uv run python -m scripts.run_eval --judge
 
 Это ручная проверка, а не unit-тест: нужны интернет, запущенный
 OpenAI-совместимый сервер и локальные модели. Результаты складываются в
-``eval_results/<дата>/``: полный JSON, сводка JSON и CSV для Excel.
+``eval_results/<дата>/``: полный JSON, сводка JSON, CSV для Excel и
+локальные трассы шагов в ``traces/``.
 """
 
 import argparse
+import io
 import os
 import sys
 import time
 import uuid
+from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
 
@@ -24,8 +28,10 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("CHECKPOINT_DB", str(PROJECT_ROOT / "eval_memory.db"))
 
-from langchain_core.messages import HumanMessage  # noqa: E402
+from langchain_core.messages import BaseMessage, HumanMessage  # noqa: E402
 
+from youtube_rag.agent.llm import make_llm  # noqa: E402
+from youtube_rag.config import JUDGE_MODEL  # noqa: E402
 from youtube_rag.evaluation import (  # noqa: E402
     DEFAULT_RESULTS_DIR,
     DEFAULT_SCENARIOS_PATH,
@@ -33,9 +39,11 @@ from youtube_rag.evaluation import (  # noqa: E402
     ScenarioResult,
     evaluate,
     load_scenarios,
+    message_trajectory,
     save_report,
     summarize,
 )
+from youtube_rag.judging import collect_fragments, judge_answer  # noqa: E402
 
 RECURSION_LIMIT = 30
 STATUS_ICONS = {"PASS": "✅", "FAIL": "❌", "REVIEW": "👀"}
@@ -72,7 +80,12 @@ def parse_args() -> argparse.Namespace:
         "--fail-under",
         type=float,
         default=None,
-        help="Вернуть код 1, если pass rate ниже этого процента",
+        help="Вернуть код 1, если правиловый pass rate ниже этого процента",
+    )
+    parser.add_argument(
+        "--judge",
+        action="store_true",
+        help="Дополнительно звать локального LLM-судью (медленнее)",
     )
     parser.add_argument(
         "--list",
@@ -99,35 +112,78 @@ def select_scenarios(
     return scenarios
 
 
-def run_scenario(app, scenario: Scenario) -> ScenarioResult:
-    """Прогоняет сценарий (и его историю) в отдельном thread_id."""
+def clean_log(text: str) -> str:
+    """Приводит прогресс-бары tqdm к обычным строкам для файла."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def run_scenario(
+    app, scenario: Scenario
+) -> tuple[ScenarioResult, list[BaseMessage], str]:
+    """Прогоняет сценарий (и его историю), возвращая результат и лог шагов."""
     thread_id = f"eval_{scenario.id}_{uuid.uuid4().hex[:8]}"
     config = {
         "configurable": {"thread_id": thread_id},
         "recursion_limit": RECURSION_LIMIT,
     }
 
+    log = io.StringIO()
     started = time.perf_counter()
     state = None
     error: str | None = None
     try:
         # history нужен для follow-up: все реплики идут в одну ветку диалога.
-        for turn in (*scenario.history, scenario.prompt):
-            state = app.invoke(
-                {"messages": [HumanMessage(content=turn)]},
-                config,
-            )
+        with redirect_stdout(log):
+            for turn in (*scenario.history, scenario.prompt):
+                state = app.invoke(
+                    {"messages": [HumanMessage(content=turn)]},
+                    config,
+                )
         messages = state.get("messages", []) if state else []
     except Exception as exc:  # harness должен продолжить остальные сценарии
         messages = []
         error = f"{type(exc).__name__}: {exc}"
 
-    return evaluate(
+    result = evaluate(
         scenario,
         messages,
         elapsed=time.perf_counter() - started,
         error=error,
     )
+    return result, list(messages), clean_log(log.getvalue())
+
+
+def write_trace(traces_dir: Path, scenario: Scenario, log_text: str) -> None:
+    """Сохраняет консольные шаги сценария для локальной диагностики."""
+    traces_dir.mkdir(parents=True, exist_ok=True)
+    (traces_dir / f"{scenario.id}.log").write_text(log_text, encoding="utf-8")
+
+
+def judge_scenario(
+    llm,
+    scenario: Scenario,
+    result: ScenarioResult,
+    messages: list[BaseMessage],
+) -> None:
+    """Дописывает оценку судьи в результат; сбой судьи не валит прогон."""
+    if result.error is not None:
+        result.judge_error = "сценарий завершился ошибкой, судья не вызывался"
+        return
+
+    try:
+        verdict = judge_answer(
+            llm,
+            question="\n".join((*scenario.history, scenario.prompt)),
+            answer=result.answer,
+            fragments=collect_fragments(messages),
+            mode=scenario.judge_mode,
+        )
+    except Exception as exc:  # судья — вспомогательная метрика, а не гейт
+        result.judge_error = f"{type(exc).__name__}: {exc}"
+        return
+
+    result.judge_score = verdict.score
+    result.judge_reason = verdict.reason
 
 
 def print_result(result: ScenarioResult) -> None:
@@ -140,6 +196,12 @@ def print_result(result: ScenarioResult) -> None:
         print(f"   ошибка: {result.error}")
     if result.failed_checks:
         print(f"   провалено: {', '.join(result.failed_checks)}")
+    if result.judge_error:
+        print(f"   ⚖️ судья: ошибка — {result.judge_error}")
+    elif result.judge_score is not None:
+        mark = "✅" if result.judge_passed else "❌"
+        reason = " ".join(result.judge_reason.split())
+        print(f"   ⚖️ судья: {result.judge_score}/5 {mark} — {reason[:200]}")
     if result.status != "PASS" or result.scenario.review_required:
         preview = " ".join(result.answer.split())
         print(f"   ответ: {preview[:300]}")
@@ -155,12 +217,16 @@ def main() -> int:
     outdir = args.outdir or (
         DEFAULT_RESULTS_DIR / datetime.now().strftime("%Y%m%d-%H%M%S")
     )
+    traces_dir = outdir / "traces"
 
     if args.list:
         for scenario in scenarios:
             history = " → ".join(scenario.history)
             prefix = f"[{history}] " if history else ""
-            print(f"{scenario.id:8} {scenario.type:14} {prefix}{scenario.prompt}")
+            print(
+                f"{scenario.id:8} {scenario.type:14} "
+                f"judge={scenario.judge_mode:6} {prefix}{scenario.prompt}"
+            )
         return 0
 
     print(f"🚀 Прогон {len(scenarios)} сценариев")
@@ -170,6 +236,13 @@ def main() -> int:
     from youtube_rag.agent.graph import get_app
 
     app = get_app()
+    judge_llm = None
+    if args.judge:
+        judge_llm = make_llm(temperature=0, model=JUDGE_MODEL)
+        print(f"   Судья: {JUDGE_MODEL} (локально, без внешних API)")
+    else:
+        print("   Судья отключён (включить: --judge)")
+
     results: list[ScenarioResult] = []
 
     for number, scenario in enumerate(scenarios, 1):
@@ -177,7 +250,12 @@ def main() -> int:
         print(f"Вопрос: {scenario.prompt}")
         if scenario.history:
             print(f"История: {scenario.history}")
-        result = run_scenario(app, scenario)
+        result, messages, log_text = run_scenario(app, scenario)
+        result.trajectory = message_trajectory(messages)
+        write_trace(traces_dir, scenario, log_text)
+        if judge_llm is not None:
+            result.judge_model = JUDGE_MODEL
+            judge_scenario(judge_llm, scenario, result, messages)
         results.append(result)
         print_result(result)
 
@@ -186,9 +264,23 @@ def main() -> int:
 
     print("\n" + "=" * 60)
     print(
-        f"📊 Pass rate: {summary['pass_rate']}% "
+        f"📊 Rule pass rate: {summary['pass_rate']}% "
         f"({summary['passed']}/{summary['scored']})"
     )
+    if not args.judge:
+        print("⚖️ Judge: отключён, метрика не считается")
+    else:
+        print(
+            f"⚖️ Judge pass rate: {summary['judge_pass_rate']}% "
+            f"({summary['judge_passed']}/{summary['judged']}), "
+            f"средний балл {summary['judge_avg']}/5"
+        )
+        print(
+            f"🎯 Combined pass rate: {summary['combined_pass_rate']}% "
+            f"({summary['combined_passed']}/{summary['combined_scored']})"
+        )
+        if summary["judge_errors"]:
+            print(f"⚠️ Ошибок судьи: {summary['judge_errors']}")
     if summary["review"]:
         print(f"👀 На ручной разбор: {summary['review']}")
     print(f"⏱ Среднее время: {summary['avg_seconds']} с")
@@ -203,9 +295,10 @@ def main() -> int:
 
     print(f"\nОтчёт: {paths['csv']}")
     print(f"Детали: {paths['json']}")
+    print(f"Трассы: {traces_dir}")
 
     if args.fail_under is not None and summary["pass_rate"] < args.fail_under:
-        print(f"\n❌ Pass rate ниже порога {args.fail_under}%")
+        print(f"\n❌ Rule pass rate ниже порога {args.fail_under}%")
         return 1
     return 0
 

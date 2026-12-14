@@ -1,5 +1,7 @@
 """Тесты правил оценки агента: без сети, LLM и моделей."""
 
+import json
+
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -8,7 +10,9 @@ from youtube_rag.evaluation import (
     cyrillic_ratio,
     evaluate,
     load_scenarios,
+    message_trajectory,
     parse_sources,
+    save_report,
     summarize,
 )
 
@@ -209,3 +213,94 @@ def test_project_golden_set_is_valid():
 
     assert len(scenarios) >= 10
     assert len({scenario.id for scenario in scenarios}) == len(scenarios)
+
+
+def test_judge_metrics_are_separate_from_rule_pass_rate():
+    strong = evaluate(make_scenario(), make_messages(VALID_ANSWER), elapsed=5)
+    strong.judge_score = 5
+    weak = evaluate(
+        make_scenario(id="scen_weak"), make_messages(VALID_ANSWER), elapsed=5
+    )
+    weak.judge_score = 3
+    skipped = evaluate(
+        make_scenario(id="scen_skip"), make_messages(VALID_ANSWER), elapsed=5
+    )
+
+    summary = summarize([strong, weak, skipped])
+
+    assert summary["pass_rate"] == 100.0
+    assert summary["judged"] == 2
+    assert summary["judge_pass_rate"] == 50.0
+    assert summary["judge_avg"] == 4.0
+    assert summary["combined_pass_rate"] == 50.0
+
+
+def test_quality_status_combines_rules_and_judge():
+    result = evaluate(make_scenario(), make_messages(VALID_ANSWER), elapsed=5)
+
+    assert result.quality_status == "SKIP"
+
+    result.judge_score = 3
+    assert result.quality_status == "FAIL"
+    assert result.status == "PASS"
+
+    result.judge_score = 4
+    assert result.quality_status == "PASS"
+
+
+def test_judge_error_is_reported_but_not_scored():
+    result = evaluate(make_scenario(), make_messages(VALID_ANSWER), elapsed=5)
+    result.judge_error = "LLMUnavailableError: нет связи"
+
+    summary = summarize([result])
+
+    assert summary["judge_errors"] == 1
+    assert summary["judged"] == 0
+    assert summary["combined_pass_rate"] == 0.0
+
+
+def test_judge_mode_is_loaded_and_validated(tmp_path):
+    path = tmp_path / "judge.jsonl"
+    path.write_text(
+        '{"id": "a", "type": "adversarial", "prompt": "x", '
+        '"judge_mode": "safety"}\n',
+        encoding="utf-8",
+    )
+    assert load_scenarios(path)[0].judge_mode == "safety"
+
+    bad = tmp_path / "bad_judge.jsonl"
+    bad.write_text(
+        '{"id": "a", "type": "normal", "prompt": "x", "judge_mode": "поэма"}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="judge_mode"):
+        load_scenarios(bad)
+
+
+def test_message_trajectory_keeps_tool_calls():
+    trajectory = message_trajectory(make_messages(VALID_ANSWER))
+
+    assert trajectory[0]["type"] == "human"
+    assert trajectory[1]["tool_calls"][0]["name"] == "search_videos"
+    assert trajectory[-1]["type"] == "ai"
+
+
+def test_save_report_includes_judge_and_trajectory(tmp_path):
+    result = evaluate(make_scenario(), make_messages(VALID_ANSWER), elapsed=5)
+    result.judge_score = 5
+    result.judge_reason = "обе проверки пройдены"
+    result.judge_model = "mi/qwen3-4b"
+    result.trajectory = message_trajectory(make_messages(VALID_ANSWER))
+
+    paths = save_report([result], tmp_path)
+
+    report = json.loads(paths["json"].read_text(encoding="utf-8"))
+    entry = report["results"][0]
+    assert entry["judge_score"] == 5
+    assert entry["judge_model"] == "mi/qwen3-4b"
+    assert entry["quality"] == "PASS"
+    assert entry["trajectory"]
+
+    csv_text = paths["csv"].read_text(encoding="utf-8-sig")
+    assert "judge_score" in csv_text
+    assert "обе проверки пройдены" in csv_text

@@ -20,10 +20,18 @@ class LLMUnavailableError(RuntimeError):
     """Сервер LLM недоступен или не может обработать запрос."""
 
 
-def make_llm(temperature: float = LLM_TEMPERATURE) -> ChatOpenAI:
-    """Создаёт клиент к LM Studio, Ollama, vLLM или другому OpenAI-совместимому API."""
+def make_llm(
+    temperature: float = LLM_TEMPERATURE,
+    *,
+    model: str | None = None,
+) -> ChatOpenAI:
+    """Создаёт клиент к LM Studio, Ollama, vLLM или другому OpenAI-совместимому API.
+
+    ``model`` позволяет взять другую локальную модель (например, для судьи),
+    не меняя настройки агента.
+    """
     return ChatOpenAI(
-        model=LLM_MODEL,
+        model=model or LLM_MODEL,
         base_url=LLM_BASE_URL,
         api_key=LLM_API_KEY,
         temperature=temperature,
