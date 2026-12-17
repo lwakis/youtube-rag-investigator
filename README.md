@@ -230,7 +230,7 @@ Copy-Item .env.example .env
 
 | Переменная | По умолчанию | Назначение |
 |---|---|---|
-| `LM_STUDIO_MODEL` | `qwen_qwen3.5-2b@q6_k` | ID модели в OpenAI-совместимом сервере |
+| `LM_STUDIO_MODEL` | `qwen_qwen3.5-2b` | ID модели в OpenAI-совместимом сервере |
 | `LM_STUDIO_BASE_URL` | `http://localhost:1234/v1` | Адрес сервера (LM Studio, Ollama, vLLM) |
 | `LM_STUDIO_API_KEY` | `lm-studio` | Ключ; для локальных серверов обычно любой |
 | `LLM_TIMEOUT` | `180` | Таймаут одного запроса к LLM, секунд |
@@ -355,7 +355,7 @@ uv sync --extra dev
 uv run pytest
 ```
 
-Сейчас в наборе **175 тестов**: конфигурация, governance, схемы ответа, пути, cookies,
+Сейчас в наборе **173 теста**: конфигурация, governance, схемы ответа, пути, cookies,
 guards принудительного пайплайна, реранкер, построение DPO-пар, деградация при
 недоступной LLM, правила eval-проверок, тайминг этапов, eval-фикстуры, локальный
 LLM-судья и сравнение моделей.
@@ -521,14 +521,6 @@ uv run python -m scripts.compare_models --quick
 
 # сравнить qwen3.5-2b с дообученной mi/qwen3-4b: те же 8 сценариев офлайн
 uv run python -m scripts.compare_models --vs-prod
-
-# сравнить Qwen3.5-2B и Qwen3.8-2B-Distill именно в Q6_K на тех же 8 сценариях
-uv run python -m scripts.compare_models \
-  --models-file data/model_candidates_q6.json --quick
-
-# три модели: Qwen3.5-2B Q6_K и Q4_K_M, Qwen3.8-2B-Distill Q4_K_M
-uv run python -m scripts.compare_models \
-  --models-file data/model_candidates_q4_q6.json --quick
 
 # весь набор на фикстурах; по умолчанию только правила, без судьи
 uv run python -m scripts.compare_models
