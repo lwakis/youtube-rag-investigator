@@ -355,7 +355,7 @@ uv sync --extra dev
 uv run pytest
 ```
 
-Сейчас в наборе **173 теста**: конфигурация, governance, схемы ответа, пути, cookies,
+Сейчас в наборе **174 теста**: конфигурация, governance, схемы ответа, пути, cookies,
 guards принудительного пайплайна, реранкер, построение DPO-пар, деградация при
 недоступной LLM, правила eval-проверок, тайминг этапов, eval-фикстуры, локальный
 LLM-судья и сравнение моделей.
@@ -521,6 +521,10 @@ uv run python -m scripts.compare_models --quick
 
 # сравнить qwen3.5-2b с дообученной mi/qwen3-4b: те же 8 сценариев офлайн
 uv run python -m scripts.compare_models --vs-prod
+
+# сравнить Qwen3.5-2B и Qwen3.8-2B-Distill именно в Q6_K на тех же 8 сценариях
+uv run python -m scripts.compare_models \
+  --models-file data/model_candidates_q6.json --quick
 
 # весь набор на фикстурах; по умолчанию только правила, без судьи
 uv run python -m scripts.compare_models

@@ -202,6 +202,31 @@ def test_prod_candidates_pair_2b_with_finetuned_4b():
     assert missing == []
 
 
+def test_q6_candidates_pin_qwen35_and_qwen38_distill_q6_k():
+    candidates = compare_models.load_candidates(
+        compare_models.PROJECT_ROOT / "data" / "model_candidates_q6.json"
+    )
+
+    assert [candidate.label for candidate in candidates] == [
+        "qwen3.5-2b-q6-k",
+        "qwen3.8-2b-distill-q6-k",
+    ]
+    models, missing = resolve_models(
+        [
+            "qwen_qwen3.5-2b@q4_k_m",
+            "qwen_qwen3.5-2b",
+            "qwen3.8-2b-distill@q4_k_m",
+            "qwen3.8-2b-distill@q6_k",
+        ],
+        candidates=candidates,
+    )
+    assert [(item.label, item.model_id) for item in models] == [
+        ("qwen3.5-2b-q6-k", "qwen_qwen3.5-2b"),
+        ("qwen3.8-2b-distill-q6-k", "qwen3.8-2b-distill@q6_k"),
+    ]
+    assert missing == []
+
+
 def test_vs_prod_dry_run_uses_two_models_and_quick_offline(monkeypatch, capsys):
     monkeypatch.setattr(compare_models, "fetch_available_models", lambda: [])
     monkeypatch.setattr(
