@@ -333,8 +333,8 @@ class ResourceMonitor:
 
 # Порядок важен: 2B, базовая 4B, 4B из Qwen3.5, LFM3.
 # Список живёт в data/model_candidates.json: чтобы сравнить новую модель,
-# достаточно добавить запись в JSON, не трогая код. Дообученную mi/qwen3-4b
-# в сравнение не берём: она уже стоит в проде, а здесь нужны базовые модели.
+# достаточно добавить запись в JSON, не трогая код. Дообученная mi/qwen3-4b
+# в базовый список не входит: она проверяется отдельно через --vs-prod.
 def load_candidates(
     path: Path | str = DEFAULT_CANDIDATES_PATH,
 ) -> tuple[Candidate, ...]:
@@ -1071,8 +1071,8 @@ def parse_args() -> argparse.Namespace:
         "--vs-prod",
         action="store_true",
         help=(
-            "Сравнить продовую mi/qwen3-4b с qwen3.5-2b на быстром срезе "
-            "из 8 сценариев (офлайн по умолчанию)"
+            "Сравнить продовую qwen3.5-2b с дообученной mi/qwen3-4b на быстром "
+            "срезе из 8 сценариев (офлайн по умолчанию)"
         ),
     )
     parser.add_argument(
