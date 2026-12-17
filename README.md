@@ -355,7 +355,7 @@ uv sync --extra dev
 uv run pytest
 ```
 
-Сейчас в наборе **168 тестов**: конфигурация, governance, схемы ответа, пути, cookies,
+Сейчас в наборе **170 тестов**: конфигурация, governance, схемы ответа, пути, cookies,
 guards принудительного пайплайна, реранкер, построение DPO-пар, деградация при
 недоступной LLM, правила eval-проверок, тайминг этапов, eval-фикстуры, локальный
 LLM-судья и сравнение моделей.
@@ -519,6 +519,9 @@ uv run python -m scripts.compare_models --list-models
 # быстрый офлайн-срез (по умолчанию): 2B, базовая 4B, Qwen3.5 4B и LFM3 по 8 сценариям
 uv run python -m scripts.compare_models --quick
 
+# проверить замену продовой mi/qwen3-4b на qwen3.5-2b: те же 8 сценариев офлайн
+uv run python -m scripts.compare_models --vs-prod
+
 # весь набор на фикстурах; по умолчанию только правила, без судьи
 uv run python -m scripts.compare_models
 
@@ -555,6 +558,13 @@ uv run python -m scripts.compare_models --quick --reranker-device cuda
 YouTube и пишет отдельный отчёт `eval_results/live-<дата>/live_report.json` и
 `live_report.csv`. Он не смешивается с матрицей сравнения моделей и отвечает
 на вопрос «не сломался ли живой пайплайн», а не «какая модель лучше».
+
+`--vs-prod` — отдельная проверка перед заменой продовой модели: сравниваются
+только дообученная `mi/qwen3-4b` и `qwen3.5-2b` на тех же 8 быстрых сценариях
+офлайн. Пара моделей лежит в `data/model_candidates_prod.json`. В конце
+печатаются пути к `answers/<id>.md` обеих моделей — их можно открыть и
+сравнить ответы глазами. Остальные файлы отчёта те же: `comparison.csv`,
+`comparison_scenarios.csv` и `comparison.json`.
 
 Список кандидатов лежит в `data/model_candidates.json`, а не в коде: чтобы
 сравнить новую модель, добавь туда запись `label`, `hints`, `fallback` и при

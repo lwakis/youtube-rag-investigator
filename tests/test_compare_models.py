@@ -182,6 +182,46 @@ def test_dry_run_defaults_to_offline_and_live_is_separate(monkeypatch, capsys):
     assert "scen_01,scen_03,scen_05,scen_07" in live_output
 
 
+def test_prod_candidates_pair_2b_with_finetuned_4b():
+    candidates = compare_models.load_candidates(
+        compare_models.DEFAULT_PROD_CANDIDATES_PATH
+    )
+
+    assert [candidate.label for candidate in candidates] == [
+        "qwen3.5-2b",
+        "mi-qwen3-4b",
+    ]
+    models, missing = resolve_models(
+        ["qwen/qwen3.5-2b", "mi/qwen3-4b@q4_k_m"],
+        candidates=candidates,
+    )
+    assert [(item.label, item.model_id) for item in models] == [
+        ("qwen3.5-2b", "qwen/qwen3.5-2b"),
+        ("mi-qwen3-4b", "mi/qwen3-4b@q4_k_m"),
+    ]
+    assert missing == []
+
+
+def test_vs_prod_dry_run_uses_two_models_and_quick_offline(monkeypatch, capsys):
+    monkeypatch.setattr(compare_models, "fetch_available_models", lambda: [])
+    monkeypatch.setattr(
+        compare_models.sys,
+        "argv",
+        ["compare_models", "--vs-prod", "--dry-run"],
+    )
+
+    assert compare_models.main() == 0
+    output = capsys.readouterr().out
+
+    assert "Моделей к сравнению: 2" in output
+    assert "qwen_qwen3.5-2b" in output
+    assert "mi/qwen3-4b" in output
+    assert "lfm3" not in output
+    assert "scen_01,scen_03,scen_05,scen_07,scen_10,scen_15,scen_16,scen_21" in output
+    assert "--offline" in output
+    assert output.count("scripts.run_eval") == 2
+
+
 def test_write_live_report_is_not_comparison_matrix(tmp_path):
     run = ModelRun(
         entry=ResolvedModel("qwen3-4b", "qwen/qwen3-4b"),

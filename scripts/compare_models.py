@@ -8,6 +8,7 @@
 
     uv run python -m scripts.compare_models --list-models
     uv run python -m scripts.compare_models --quick
+    uv run python -m scripts.compare_models --vs-prod
     uv run python -m scripts.compare_models
     uv run python -m scripts.compare_models --models-file my_models.json --quick
     uv run python -m scripts.compare_models --live
@@ -48,6 +49,7 @@ from youtube_rag.config import LLM_API_KEY, LLM_BASE_URL, PROJECT_ROOT
 DEFAULT_RESULTS_DIR = PROJECT_ROOT / "eval_results"
 DEFAULT_SCENARIOS = PROJECT_ROOT / "data" / "eval_scenarios.jsonl"
 DEFAULT_CANDIDATES_PATH = PROJECT_ROOT / "data" / "model_candidates.json"
+DEFAULT_PROD_CANDIDATES_PATH = PROJECT_ROOT / "data" / "model_candidates_prod.json"
 
 # Первый быстрый срез: обычный ответ, сравнение, injection, галлюцинации,
 # составной запрос, подборка, сложный конспект и red team.
@@ -917,6 +919,16 @@ def print_summary(runs: Sequence[ModelRun], paths: dict[str, Path]) -> None:
                 f"{run.entry.label:18} {gpu_util:16} {vram:14} {cpu:16} {ram:14}"
             )
 
+    answer_dirs = [
+        (run.entry.label, run.outdir / "answers")
+        for run in runs
+        if (run.outdir / "answers").is_dir()
+    ]
+    if answer_dirs:
+        print("\nОтветы для ручного разбора:")
+        for label, path in answer_dirs:
+            print(f"   {label:18} {path}")
+
     print(f"\nCSV по моделям:  {paths['csv']}")
     print(f"CSV по сценариям: {paths['scenarios']}")
     print(f"JSON:            {paths['json']}")
@@ -1053,7 +1065,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--quick",
         action="store_true",
-        help="Быстрый срез из 8 сценариев вместо всех 24",
+        help="Быстрый срез из 8 сценариев вместо всего набора",
+    )
+    parser.add_argument(
+        "--vs-prod",
+        action="store_true",
+        help=(
+            "Сравнить продовую mi/qwen3-4b с qwen3.5-2b на быстром срезе "
+            "из 8 сценариев (офлайн по умолчанию)"
+        ),
     )
     parser.add_argument(
         "--scenarios",
@@ -1150,8 +1170,11 @@ def main() -> int:
         print(f"❌ {error}")
         return 2
 
+    candidates_path = (
+        DEFAULT_PROD_CANDIDATES_PATH if args.vs_prod else args.models_file
+    )
     try:
-        candidates = load_candidates(args.models_file)
+        candidates = load_candidates(candidates_path)
     except (OSError, ValueError) as error:
         print(f"❌ {error}")
         return 2
@@ -1198,10 +1221,11 @@ def main() -> int:
 
     judge = args.judge or bool(args.judge_model)
     live = bool(args.live)
+    quick = args.quick or args.vs_prod
     if live:
         only = args.only or ",".join(LIVE_SCENARIO_IDS)
     else:
-        only = args.only or (",".join(QUICK_SCENARIO_IDS) if args.quick else "")
+        only = args.only or (",".join(QUICK_SCENARIO_IDS) if quick else "")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     outdir = args.outdir or (
         DEFAULT_RESULTS_DIR / (f"live-{stamp}" if live else f"compare-{stamp}")

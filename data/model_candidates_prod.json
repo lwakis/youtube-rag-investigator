@@ -1,0 +1,14 @@
+{
+  "candidates": [
+    {
+      "label": "qwen3.5-2b",
+      "hints": ["qwen3.5-2b", "qwen3_5-2b", "qwen35-2b"],
+      "fallback": "qwen_qwen3.5-2b"
+    },
+    {
+      "label": "mi-qwen3-4b",
+      "hints": ["mi/qwen3-4b", "mi_qwen3_4b"],
+      "fallback": "mi/qwen3-4b"
+    }
+  ]
+}
