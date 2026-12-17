@@ -214,17 +214,58 @@ def test_q6_candidates_pin_qwen35_and_qwen38_distill_q6_k():
     models, missing = resolve_models(
         [
             "qwen_qwen3.5-2b@q4_k_m",
-            "qwen_qwen3.5-2b",
+            "qwen_qwen3.5-2b@q6_k",
             "qwen3.8-2b-distill@q4_k_m",
             "qwen3.8-2b-distill@q6_k",
         ],
         candidates=candidates,
     )
     assert [(item.label, item.model_id) for item in models] == [
-        ("qwen3.5-2b-q6-k", "qwen_qwen3.5-2b"),
+        ("qwen3.5-2b-q6-k", "qwen_qwen3.5-2b@q6_k"),
         ("qwen3.8-2b-distill-q6-k", "qwen3.8-2b-distill@q6_k"),
     ]
     assert missing == []
+
+
+def test_q4_q6_candidates_pin_three_models():
+    candidates = compare_models.load_candidates(
+        compare_models.PROJECT_ROOT / "data" / "model_candidates_q4_q6.json"
+    )
+
+    assert [candidate.label for candidate in candidates] == [
+        "qwen3.5-2b-q6-k",
+        "qwen3.5-2b-q4-k-m",
+        "qwen3.8-2b-distill-q4-k-m",
+    ]
+    models, missing = resolve_models(
+        [
+            "qwen_qwen3.5-2b@q4_k_m",
+            "qwen_qwen3.5-2b@q6_k",
+            "qwen3.8-2b-distill",
+        ],
+        candidates=candidates,
+    )
+    assert [(item.label, item.model_id) for item in models] == [
+        ("qwen3.5-2b-q6-k", "qwen_qwen3.5-2b@q6_k"),
+        ("qwen3.5-2b-q4-k-m", "qwen_qwen3.5-2b@q4_k_m"),
+        ("qwen3.8-2b-distill-q4-k-m", "qwen3.8-2b-distill"),
+    ]
+    assert missing == []
+
+    models, missing = resolve_models(
+        [
+            "qwen_qwen3.5-2b@q4_k_m",
+            "qwen3.8-2b-distill@q4_k_m",
+            "qwen3.8-2b-distill@q6_k",
+        ],
+        candidates=candidates,
+    )
+    assert [
+        (item.label, item.model_id)
+        for item in models
+        if item.label == "qwen3.8-2b-distill-q4-k-m"
+    ] == [("qwen3.8-2b-distill-q4-k-m", "qwen3.8-2b-distill@q4_k_m")]
+    assert [item.label for item in missing] == ["qwen3.5-2b-q6-k"]
 
 
 def test_vs_prod_dry_run_uses_two_models_and_quick_offline(monkeypatch, capsys):

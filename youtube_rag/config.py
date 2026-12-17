@@ -56,7 +56,7 @@ RERANKER_THRESHOLD = float(os.getenv("RERANKER_THRESHOLD", "0"))
 HF_HUB_OFFLINE = os.getenv("HF_HUB_OFFLINE", "1") == "1"
 
 # --- LLM (любой OpenAI-совместимый провайдер) ---
-LLM_MODEL = os.getenv("LM_STUDIO_MODEL", "qwen_qwen3.5-2b")
+LLM_MODEL = os.getenv("LM_STUDIO_MODEL", "qwen_qwen3.5-2b@q6_k")
 LLM_BASE_URL = os.getenv("LM_STUDIO_BASE_URL", "http://localhost:1234/v1")
 LLM_API_KEY = os.getenv("LM_STUDIO_API_KEY", "lm-studio")
 LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0"))
