@@ -16,6 +16,7 @@ from langchain_core.messages import (
     BaseMessage,
     HumanMessage,
     SystemMessage,
+    ToolMessage,
 )
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
@@ -106,6 +107,39 @@ def agent_node(state: AgentState):
         }
 
 
+def _trim_history(
+    history: list[BaseMessage], limit: int = MAX_HISTORY
+) -> list[BaseMessage]:
+    """Оставляет последние сообщения, сохраняя исходный вопрос пользователя.
+
+    Некоторые chat-шаблоны (например, Qwen3.5 с tool-calling) требуют, чтобы
+    в запросе был хотя бы один ``user``. Простое обрезание хвоста может выкинуть
+    исходный ``HumanMessage`` и оставить ``ToolMessage`` без вызова инструмента.
+    """
+    if len(history) <= limit:
+        return history
+    if limit <= 0:
+        return []
+
+    first_user = next(
+        (message for message in history if isinstance(message, HumanMessage)),
+        None,
+    )
+    tail = history[-(limit - 1) :] if first_user and limit > 1 else []
+    if first_user is None:
+        tail = history[-limit:]
+
+    # Начало хвоста не должно быть ответом инструмента без его вызова.
+    while tail and isinstance(tail[0], ToolMessage):
+        tail = tail[1:]
+
+    if first_user is not None and not any(
+        message is first_user for message in tail
+    ):
+        tail = [first_user, *tail]
+    return tail
+
+
 def _fallback_summary(text: str) -> str:
     """Не показывает сырой JSON инструмента как конспект.
 
@@ -134,7 +168,7 @@ def _agent_node(state: AgentState):
     # Ограничиваем историю, чтобы не переполнять контекст.
     if len(history) > MAX_HISTORY:
         print(f"   [CONTEXT] Обрезаем историю с {len(history)} до {MAX_HISTORY} сообщений.")
-        history = history[-MAX_HISTORY:]
+        history = _trim_history(history)
 
     messages = [system_message] + history
 
