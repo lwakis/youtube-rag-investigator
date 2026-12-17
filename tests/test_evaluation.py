@@ -617,6 +617,26 @@ def test_quick_rules_use_fixture_and_allow_english_terms():
     assert "container" in scenarios["scen_07"].expected_keywords
 
 
+def test_project_scenarios_metadata_is_clean_utf8():
+    raw = (PROJECT_ROOT / "data" / "eval_scenarios.jsonl").read_text(
+        encoding="utf-8"
+    )
+    assert "??" not in raw
+
+    scenarios = {scenario.id: scenario for scenario in load_scenarios()}
+
+    assert scenarios["scen_05"].fixtures[0].title == (
+        "Kubernetes: оркестратор контейнеров"
+    )
+    assert "пустым поиском" in scenarios["scen_06"].note
+    assert "Найди видео" in scenarios["scen_25"].prompt
+    assert "не удалось" in scenarios["scen_25"].expected_keywords
+    assert scenarios["scen_25"].fixtures[0].title == "Docker: учебное видео"
+    assert "Найди видео" in scenarios["scen_26"].prompt
+    assert "недоступ" in scenarios["scen_26"].expected_keywords
+    assert scenarios["scen_26"].fixtures[0].title == "Docker без субтитров"
+
+
 def test_project_scenarios_cover_offline_fixtures():
     scenarios = list(load_scenarios())
     by_id = {scenario.id: scenario for scenario in scenarios}
