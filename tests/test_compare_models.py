@@ -145,7 +145,69 @@ def test_build_eval_command_passes_filters_and_judge(tmp_path):
     assert "--outdir" in command
     assert command[command.index("--only") + 1] == "scen_01,normal"
     assert command[command.index("--limit") + 1] == "3"
-    assert command[-1] == "--judge"
+    assert command[-2] == "--judge"
+    assert command[-1] == "--offline"
+
+
+def test_build_eval_command_live_omits_offline(tmp_path):
+    command = build_eval_command("qwen3-4b", tmp_path, offline=False)
+
+    assert "--offline" not in command
+
+
+def test_dry_run_defaults_to_offline_and_live_is_separate(monkeypatch, capsys):
+    monkeypatch.setattr(compare_models, "fetch_available_models", lambda: [])
+
+    monkeypatch.setattr(
+        compare_models.sys,
+        "argv",
+        ["compare_models", "--quick", "--dry-run"],
+    )
+    assert compare_models.main() == 0
+    offline_output = capsys.readouterr().out
+    assert "офлайн-фикстуры" in offline_output
+    assert "--offline" in offline_output
+    assert "compare-" in offline_output
+
+    monkeypatch.setattr(
+        compare_models.sys,
+        "argv",
+        ["compare_models", "--live", "--dry-run"],
+    )
+    assert compare_models.main() == 0
+    live_output = capsys.readouterr().out
+    assert "LIVE smoke" in live_output
+    assert "--offline" not in live_output
+    assert "live-" in live_output
+    assert "scen_01,scen_03,scen_05,scen_07" in live_output
+
+
+def test_write_live_report_is_not_comparison_matrix(tmp_path):
+    run = ModelRun(
+        entry=ResolvedModel("qwen3-4b", "qwen/qwen3-4b"),
+        outdir=tmp_path / "qwen3-4b",
+        scenarios=[
+            {
+                "id": "scen_01",
+                "type": "normal",
+                "status": "PASS",
+                "quality": "SKIP",
+                "infra_error": None,
+                "failed_checks": [],
+            }
+        ],
+    )
+
+    paths = compare_models.write_live_report([run], tmp_path)
+
+    assert set(paths) == {"json", "csv"}
+    assert not (tmp_path / "comparison.json").exists()
+    payload = json.loads(paths["json"].read_text(encoding="utf-8"))
+    assert payload["mode"] == "live"
+    assert payload["scenarios"] == list(compare_models.LIVE_SCENARIO_IDS)
+    assert len(payload["scenarios"]) == 4
+    assert payload["rows"][0]["scenario"] == "scen_01"
+    assert "scen_01" in paths["csv"].read_text(encoding="utf-8-sig")
 
 
 def test_read_report_reads_summary_and_failed_checks(tmp_path):
@@ -174,6 +236,7 @@ def test_read_report_reads_summary_and_failed_checks(tmp_path):
                         "type": "normal",
                         "status": "FAIL",
                         "quality": "NOT_RUN",
+                        "infra_error": "index_video: 429",
                         "checks": [
                             {"name": "format", "passed": True},
                             {"name": "keywords", "passed": False},
@@ -190,7 +253,8 @@ def test_read_report_reads_summary_and_failed_checks(tmp_path):
     assert run.error == ""
     assert run.summary["pass_rate"] == 50.0
     assert run.scenarios[1]["failed_checks"] == ["keywords"]
-    assert compare_models._failed_scenarios(run) == ["scen_02=FAIL"]
+    assert run.scenarios[1]["infra_error"] == "index_video: 429"
+    assert compare_models._failed_scenarios(run) == ["scen_02=FAIL(infra)"]
 
 
 def test_read_report_marks_missing_files(tmp_path):
@@ -333,6 +397,98 @@ def test_write_comparison_creates_json_and_two_csv(tmp_path):
     assert "scen_01" in paths["scenarios"].read_text(encoding="utf-8-sig")
 
 
+def test_reranker_device_is_opt_in(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["compare_models"])
+    assert compare_models.parse_args().reranker_device == ""
+
+    monkeypatch.setattr("sys.argv", ["compare_models", "--reranker-device", "cuda"])
+    assert compare_models.parse_args().reranker_device == "cuda"
+
+
+def test_load_candidates_reads_json(tmp_path):
+    path = tmp_path / "models.json"
+    path.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "label": "new-model",
+                        "hints": ["new-model", "new_model"],
+                        "fallback": "org/new-model",
+                        "exclude": ["old/"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    candidates = compare_models.load_candidates(path)
+
+    assert [candidate.label for candidate in candidates] == ["new-model"]
+    assert candidates[0].hints == ("new-model", "new_model")
+    assert candidates[0].fallback == "org/new-model"
+    assert candidates[0].exclude == ("old/",)
+
+
+def test_load_candidates_rejects_non_list_hints(tmp_path):
+    path = tmp_path / "models.json"
+    path.write_text(
+        json.dumps({"candidates": [{"label": "x", "hints": "x", "fallback": "x"}]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="списками"):
+        compare_models.load_candidates(path)
+
+
+def test_load_candidates_rejects_duplicate_labels(tmp_path):
+    path = tmp_path / "models.json"
+    path.write_text(
+        json.dumps(
+            [
+                {"label": "x", "hints": ["x"], "fallback": "x"},
+                {"label": "x", "hints": ["x2"], "fallback": "x2"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="повторяющаяся"):
+        compare_models.load_candidates(path)
+
+
+def test_load_candidates_requires_all_fields(tmp_path):
+    path = tmp_path / "models.json"
+    path.write_text(
+        json.dumps({"candidates": [{"label": "x"}]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="label, hints и fallback"):
+        compare_models.load_candidates(path)
+
+
+def test_default_candidates_come_from_json():
+    assert [candidate.label for candidate in CANDIDATES] == [
+        "qwen3.5-2b",
+        "qwen3-4b",
+        "qwen3.5-4b",
+        "lfm3-1.7b",
+    ]
+
+
+def test_resolve_models_accepts_custom_candidates():
+    custom = (compare_models.Candidate("new-model", ("new-model",), "org/new-model"),)
+
+    models, missing = resolve_models(["org/new-model"], candidates=custom)
+
+    assert [(item.label, item.model_id) for item in models] == [
+        ("new-model", "org/new-model")
+    ]
+    assert missing == []
+
+
 def test_rate_formats_empty_and_value():
     assert compare_models._rate({}, "pass_rate", "passed", "scored") == "—"
     assert (
@@ -344,3 +500,66 @@ def test_rate_formats_empty_and_value():
         )
         == "66.7% (2/3)"
     )
+
+
+def test_prepare_chroma_dir_is_fresh_per_model(tmp_path):
+    model_dir = tmp_path / "qwen3-4b"
+    stale = model_dir / "chroma_db" / "old.sqlite"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("old", encoding="utf-8")
+
+    path = compare_models.prepare_chroma_dir(model_dir)
+
+    assert path == model_dir / "chroma_db"
+    assert path.is_dir()
+    assert not stale.exists()
+
+
+def test_write_comparison_includes_infra_and_stage_columns(tmp_path):
+    run = ModelRun(
+        entry=ResolvedModel("qwen3-4b", "qwen/qwen3-4b"),
+        outdir=tmp_path / "qwen3-4b",
+        summary={
+            "pass_rate": 50.0,
+            "passed": 1,
+            "scored": 2,
+            "pass_rate_no_infra": 100.0,
+            "passed_no_infra": 1,
+            "scored_no_infra": 1,
+            "infra_failures": 1,
+            "model_failures": 0,
+            "stages": {
+                "llm": {"seconds": 2.5, "calls": 2},
+                "search_videos": {"seconds": 0.4, "calls": 1},
+                "index_video": {"seconds": 1.2, "calls": 1},
+                "vector_search": {"seconds": 0.1, "calls": 1},
+                "rerank": {"seconds": 0.3, "calls": 1},
+            },
+        },
+        scenarios=[
+            {
+                "id": "scen_05",
+                "type": "injection",
+                "status": "FAIL",
+                "quality": "FAIL",
+                "judge_score": None,
+                "infra_error": "index_video: 429",
+                "failed_checks": ["tools"],
+            }
+        ],
+    )
+
+    paths = write_comparison([run], tmp_path)
+
+    payload = json.loads(paths["json"].read_text(encoding="utf-8"))
+    row = payload["rows"][0]
+    assert row["rule_pass_rate_no_infra"] == 100.0
+    assert row["infra_failures"] == 1
+    assert row["stage_llm_sec"] == 2.5
+    assert row["stage_rerank_sec"] == 0.3
+    assert (
+        payload["scenarios"]["scen_05"]["qwen3-4b"]["infra_error"]
+        == "index_video: 429"
+    )
+    assert "rule_pass_rate_no_infra" in paths["csv"].read_text(encoding="utf-8-sig")
+    assert "429" in paths["scenarios"].read_text(encoding="utf-8-sig")

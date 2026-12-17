@@ -32,6 +32,7 @@ from youtube_rag.agent.guards import (
     clean_search_query,
     count_tool_calls,
     extract_indexed_video_id,
+    failed_index_video_ids,
     filter_sources,
     first_user_content,
     has_tool_call,
@@ -69,6 +70,10 @@ class AgentState(TypedDict):
 POLICY = GovernancePolicy()
 
 MAX_HISTORY = 12
+
+NO_TRANSCRIPT_MESSAGE = (
+    "Не удалось получить транскрипт ни одного из найденных видео."
+)
 
 
 @lru_cache(maxsize=1)
@@ -138,6 +143,59 @@ def _agent_node(state: AgentState):
 
     if not can_call:
         print(f"   [GOVERNANCE] 🛑 Блокировка: {reason}")
+        indexed = sorted(indexed_video_ids(state["messages"]))
+        # Без успешно проиндексированного видео отвечать нельзя: модель
+        # начнёт пересказывать свои знания и выдаст их за RAG-ответ.
+        if not indexed:
+            print(
+                "   [GUARD] Нет проиндексированных видео — "
+                "не отвечаем по знаниям модели."
+            )
+            return {
+                "messages": [
+                    AIMessage(content=format_final_answer(NO_TRANSCRIPT_MESSAGE, []))
+                ]
+            }
+
+        # Лимит индексации мог закончиться на ошибке (например, 429), а
+        # успешно проиндексированное видео ещё не искали. Сначала даём
+        # выполнить поиск по нему, иначе финальный ответ будет без фрагментов.
+        pending_search_id = indexed_video_id_without_search(state["messages"])
+        if (
+            pending_search_id is None
+            and count_tool_calls(state["messages"], "search_in_video") == 0
+        ):
+            pending_search_id = indexed[-1]
+        total_calls = sum(
+            len(getattr(message, "tool_calls", None) or [])
+            for message in state["messages"]
+        )
+        if (
+            pending_search_id
+            and count_tool_calls(state["messages"], "index_video")
+            >= POLICY.max_index_video_calls
+            and count_tool_calls(state["messages"], "search_in_video")
+            < POLICY.max_search_in_video_calls
+            and total_calls < POLICY.max_total_calls
+        ):
+            print(
+                "   [GUARD] Лимит индексации исчерпан, но поиск по "
+                f"проиндексированному видео не выполнялся. Ищем: {pending_search_id}."
+            )
+            return {
+                "messages": [
+                    make_tool_call_message(
+                        name="search_in_video",
+                        args={
+                            "video_id": pending_search_id,
+                            "query": first_user_content(state["messages"]),
+                        },
+                        call_id="forced_search_in_budget_001",
+                        content="Ищу в уже проиндексированном видео.",
+                    )
+                ]
+            }
+
         # Бюджет исчерпан — просим финальный ответ по уже собранным данным.
         final_prompt = HumanMessage(content=governance_warning(reason))
         response = invoke_llm(llm, messages + [final_prompt])
@@ -162,7 +220,7 @@ def _agent_node(state: AgentState):
                 AIMessage(
                     content=ensure_final_answer(
                         text,
-                        sorted(indexed_video_ids(state["messages"])),
+                        indexed,
                     )
                 )
             ]
@@ -191,16 +249,52 @@ def _agent_node(state: AgentState):
     if first_call_name == "search_in_video":
         target_id = (calls[0].get("args") or {}).get("video_id")
         if target_id and str(target_id) not in indexed_video_ids(state["messages"]):
-            print(
-                f"   [GUARD] Видео {target_id} ещё не проиндексировано, "
-                "заменяем search_in_video на index_video."
-            )
-            response = make_tool_call_message(
-                name="index_video",
-                args={"video_id": str(target_id)},
-                call_id=calls[0].get("id") or "forced_index_pre_001",
-                content="Сначала индексирую видео.",
-            )
+            failed = failed_index_video_ids(state["messages"])
+            replacement = next_unindexed_video_id(state["messages"])
+            if str(target_id) in failed and pending_search_id:
+                print(
+                    f"   [GUARD] Видео {target_id} не проиндексировалось, "
+                    f"ищем в уже проиндексированном: {pending_search_id}."
+                )
+                response = make_tool_call_message(
+                    name="search_in_video",
+                    args={
+                        "video_id": pending_search_id,
+                        "query": first_user_content(state["messages"]),
+                    },
+                    call_id=calls[0].get("id") or "forced_search_in_pre_001",
+                    content="Ищу в уже проиндексированном видео.",
+                )
+            elif str(target_id) in failed and replacement:
+                print(
+                    f"   [GUARD] Видео {target_id} не проиндексировалось, "
+                    f"пробуем следующее: {replacement}."
+                )
+                response = make_tool_call_message(
+                    name="index_video",
+                    args={"video_id": replacement},
+                    call_id=calls[0].get("id") or "forced_index_pre_001",
+                    content="Пробую другое видео из выдачи.",
+                )
+            elif str(target_id) in failed:
+                print(
+                    "   [GUARD] Все найденные видео уже пробовали "
+                    "индексировать, отвечать по ним нельзя."
+                )
+                response = AIMessage(
+                    content=format_final_answer(NO_TRANSCRIPT_MESSAGE, [])
+                )
+            else:
+                print(
+                    f"   [GUARD] Видео {target_id} ещё не проиндексировано, "
+                    "заменяем search_in_video на index_video."
+                )
+                response = make_tool_call_message(
+                    name="index_video",
+                    args={"video_id": str(target_id)},
+                    call_id=calls[0].get("id") or "forced_index_pre_001",
+                    content="Сначала индексирую видео.",
+                )
 
     # Модель может индексировать следующее видео, не выполнив поиск по
     # предыдущему. Заставляем сначала закончить текущий шаг пайплайна.
@@ -218,6 +312,32 @@ def _agent_node(state: AgentState):
             call_id=calls[0].get("id") or "forced_search_in_pre_001",
             content="Сначала ищу внутри уже проиндексированного видео.",
         )
+
+    # Повторно индексировать видео, на котором уже была ошибка, бесполезно:
+    # при 429 лучше попробовать следующий результат поиска.
+    elif first_call_name == "index_video":
+        target_id = (calls[0].get("args") or {}).get("video_id")
+        failed = failed_index_video_ids(state["messages"])
+        replacement = next_unindexed_video_id(state["messages"])
+        if target_id and str(target_id) in failed and replacement:
+            print(
+                f"   [GUARD] Видео {target_id} не проиндексировалось, "
+                f"пробуем следующее: {replacement}."
+            )
+            response = make_tool_call_message(
+                name="index_video",
+                args={"video_id": replacement},
+                call_id=calls[0].get("id") or "forced_index_pre_002",
+                content="Пробую другое видео из выдачи.",
+            )
+        elif target_id and str(target_id) in failed:
+            print(
+                "   [GUARD] Все найденные видео уже пробовали "
+                "индексировать, отвечать по ним нельзя."
+            )
+            response = AIMessage(
+                content=format_final_answer(NO_TRANSCRIPT_MESSAGE, [])
+            )
 
     if not calls:
         has_search = has_tool_call(state["messages"], "search_videos")
@@ -348,10 +468,22 @@ def _agent_node(state: AgentState):
                 # Источниками могут быть только реально проиндексированные
                 # видео: модель иногда приписывает ID из выдачи поиска.
                 allowed_sources = indexed_video_ids(state["messages"])
-                if allowed_sources:
-                    filtered = filter_sources(parsed.sources, allowed_sources)
-                    parsed.sources = filtered or sorted(allowed_sources)
-
+                if not allowed_sources:
+                    print(
+                        "   [GUARD] Нет проиндексированных видео — "
+                        "не отвечаем по знаниям модели."
+                    )
+                    return {
+                        "messages": [
+                            AIMessage(
+                                content=format_final_answer(
+                                    NO_TRANSCRIPT_MESSAGE, []
+                                )
+                            )
+                        ]
+                    }
+                filtered = filter_sources(parsed.sources, allowed_sources)
+                parsed.sources = filtered or sorted(allowed_sources)
                 # Транскрипты хранятся без таймкодов, поэтому «3:15-4:00» —
                 # выдумка модели. Убираем такие предложения из ответа.
                 parsed.summary, fabricated = strip_fabricated_timestamps(
@@ -378,7 +510,10 @@ def _agent_node(state: AgentState):
                 retry_response = invoke_llm(
                     llm, messages + [HumanMessage(content=error_message)]
                 )
+                indexed = sorted(indexed_video_ids(state["messages"]))
                 retry_text = _fallback_summary(str(retry_response.content))
+                if not indexed:
+                    retry_text = NO_TRANSCRIPT_MESSAGE
                 retry_text, fabricated = strip_fabricated_timestamps(
                     retry_text, state["messages"]
                 )
@@ -390,7 +525,7 @@ def _agent_node(state: AgentState):
                 response = AIMessage(
                     content=ensure_final_answer(
                         retry_text,
-                        sorted(indexed_video_ids(state["messages"])),
+                        indexed,
                     )
                 )
 

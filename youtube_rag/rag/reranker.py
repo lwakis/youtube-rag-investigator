@@ -35,7 +35,30 @@ def get_reranker() -> Any:
         os.environ["HF_HUB_OFFLINE"] = "1"
 
     print(f"Загрузка модели-аналитика ({RERANKER_MODEL})...")
-    return CrossEncoder(RERANKER_MODEL, device=RERANKER_DEVICE)
+    return CrossEncoder(
+        RERANKER_MODEL,
+        device=RERANKER_DEVICE,
+        **_load_kwargs(RERANKER_DEVICE),
+    )
+
+
+def _load_kwargs(device: str) -> dict[str, Any]:
+    """Подбирает dtype под устройство.
+
+    На CPU bf16 из конфига модели эмулируется и работает в разы медленнее
+    float32: на 6 фрагментах замер дал ~35 с против ~6 с. На GPU bf16,
+    наоборот, быстрый, поэтому там dtype модели не трогаем.
+    """
+    if str(device).lower().startswith("cpu"):
+        import torch
+
+        return {"model_kwargs": {"torch_dtype": torch.float32}}
+    return {}
+
+
+def warmup() -> None:
+    """Загружает модель и считает одну пару вне тайминга первого сценария."""
+    get_reranker().predict([["warmup", "warmup"]])
 
 
 def _sigmoid(value: float) -> float:

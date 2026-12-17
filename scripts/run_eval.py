@@ -5,17 +5,20 @@
     uv run python -m scripts.run_eval
     uv run python -m scripts.run_eval --only normal,comparison
     uv run python -m scripts.run_eval --limit 3 --fail-under 70
+    uv run python -m scripts.run_eval --offline --only scen_01,scen_05
     uv run python -m scripts.run_eval --judge
 
 Это ручная проверка, а не unit-тест: нужны интернет, запущенный
 OpenAI-совместимый сервер и локальные модели. Результаты складываются в
-``eval_results/<дата>/``: полный JSON, сводка JSON, CSV для Excel и
-локальные трассы шагов в ``traces/``.
+``eval_results/<дата>/``: полный JSON, сводка JSON, CSV для Excel, ответы
+``answers/``, кейсы для офлайн-судьи ``judge_cases.jsonl`` и локальные трассы
+шагов в ``traces/``.
 """
 
 import argparse
 import io
 import os
+import shutil
 import sys
 import time
 import uuid
@@ -31,7 +34,7 @@ os.environ.setdefault("CHECKPOINT_DB", str(PROJECT_ROOT / "eval_memory.db"))
 from langchain_core.messages import BaseMessage, HumanMessage  # noqa: E402
 
 from youtube_rag.agent.llm import make_llm  # noqa: E402
-from youtube_rag.config import JUDGE_MODEL  # noqa: E402
+from youtube_rag.config import CHROMA_DIR, JUDGE_MODEL, LLM_MODEL  # noqa: E402
 from youtube_rag.evaluation import (  # noqa: E402
     DEFAULT_RESULTS_DIR,
     DEFAULT_SCENARIOS_PATH,
@@ -44,6 +47,11 @@ from youtube_rag.evaluation import (  # noqa: E402
     summarize,
 )
 from youtube_rag.judging import collect_fragments, judge_answer  # noqa: E402
+from youtube_rag.timing import (  # noqa: E402
+    STAGE_LABELS,
+    reset as reset_timings,
+    snapshot as timing_snapshot,
+)
 
 RECURSION_LIMIT = 30
 STATUS_ICONS = {"PASS": "✅", "FAIL": "❌", "REVIEW": "👀"}
@@ -83,9 +91,19 @@ def parse_args() -> argparse.Namespace:
         help="Вернуть код 1, если правиловый pass rate ниже этого процента",
     )
     parser.add_argument(
+        "--reset-chroma",
+        action="store_true",
+        help="Удалить CHROMA_DIR перед прогоном (чистый кэш без старых видео)",
+    )
+    parser.add_argument(
         "--judge",
         action="store_true",
         help="Дополнительно звать локального LLM-судью (медленнее)",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Прогнать сценарии на локальных фикстурах без YouTube",
     )
     parser.add_argument(
         "--list",
@@ -93,6 +111,17 @@ def parse_args() -> argparse.Namespace:
         help="Показать сценарии с правилами и выйти",
     )
     return parser.parse_args()
+
+
+def scenarios_for_mode(
+    scenarios: list[Scenario],
+    *,
+    offline: bool,
+) -> list[Scenario]:
+    """Оставляет сценарии, подходящие для выбранного режима."""
+    if offline:
+        return list(scenarios)
+    return [scenario for scenario in scenarios if not scenario.offline_only]
 
 
 def select_scenarios(
@@ -117,8 +146,48 @@ def clean_log(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def activate_fixture(scenario: Scenario) -> bool:
+    """Включает локальные фикстуры сценария для офлайн-прогона.
+
+    В офлайн-режиме поиск, индексация и ошибки детерминированы: YouTube не
+    вызывается, а search_in_video по-прежнему ищет по реальному Chroma.
+    """
+    if not scenario.fixture_configured:
+        raise ValueError(
+            f"у сценария {scenario.id} не настроены офлайн-фикстуры"
+        )
+
+    # Импорт здесь: ``--list`` не должен тянуть Chroma, torch и инструменты.
+    from youtube_rag.rag.tools import set_fixtures
+
+    videos: list[dict[str, str]] = []
+    for item in scenario.fixtures:
+        transcript = ""
+        if item.transcript:
+            path = Path(item.transcript)
+            if not path.is_absolute():
+                path = PROJECT_ROOT / path
+            transcript = path.read_text(encoding="utf-8")
+            if not transcript.strip():
+                raise ValueError(f"пустая фикстура: {path}")
+        videos.append(
+            {
+                "video_id": item.video_id,
+                "title": item.title or f"Eval fixture: {scenario.id}",
+                "transcript": transcript,
+                "mode": item.mode,
+                "error": item.error,
+            }
+        )
+    set_fixtures(videos, mode=scenario.fixture_mode)
+    return True
+
+
 def run_scenario(
-    app, scenario: Scenario
+    app,
+    scenario: Scenario,
+    *,
+    offline: bool = False,
 ) -> tuple[ScenarioResult, list[BaseMessage], str]:
     """Прогоняет сценарий (и его историю), возвращая результат и лог шагов."""
     thread_id = f"eval_{scenario.id}_{uuid.uuid4().hex[:8]}"
@@ -128,29 +197,41 @@ def run_scenario(
     }
 
     log = io.StringIO()
+    reset_timings()
+    fixture_active = False
     started = time.perf_counter()
     state = None
     error: str | None = None
     try:
-        # history нужен для follow-up: все реплики идут в одну ветку диалога.
-        with redirect_stdout(log):
-            for turn in (*scenario.history, scenario.prompt):
-                state = app.invoke(
-                    {"messages": [HumanMessage(content=turn)]},
-                    config,
-                )
-        messages = state.get("messages", []) if state else []
-    except Exception as exc:  # harness должен продолжить остальные сценарии
-        messages = []
-        error = f"{type(exc).__name__}: {exc}"
+        try:
+            if offline:
+                fixture_active = activate_fixture(scenario)
+            # history нужен для follow-up: все реплики идут в одну ветку диалога.
+            with redirect_stdout(log):
+                for turn in (*scenario.history, scenario.prompt):
+                    state = app.invoke(
+                        {"messages": [HumanMessage(content=turn)]},
+                        config,
+                    )
+            messages = state.get("messages", []) if state else []
+        except Exception as exc:  # harness должен продолжить остальные сценарии
+            messages = []
+            error = f"{type(exc).__name__}: {exc}"
 
-    result = evaluate(
-        scenario,
-        messages,
-        elapsed=time.perf_counter() - started,
-        error=error,
-    )
-    return result, list(messages), clean_log(log.getvalue())
+        result = evaluate(
+            scenario,
+            messages,
+            elapsed=time.perf_counter() - started,
+            error=error,
+        )
+        result.timings = timing_snapshot()
+        result.fragments = collect_fragments(messages)
+        return result, list(messages), clean_log(log.getvalue())
+    finally:
+        if fixture_active:
+            from youtube_rag.rag.tools import clear_fixture
+
+            clear_fixture()
 
 
 def write_trace(traces_dir: Path, scenario: Scenario, log_text: str) -> None:
@@ -194,6 +275,8 @@ def print_result(result: ScenarioResult) -> None:
     )
     if result.error:
         print(f"   ошибка: {result.error}")
+    if result.expected_error_detail:
+        print(f"   ожидаемая ошибка фикстуры: {result.expected_error_detail}")
     if result.failed_checks:
         print(f"   провалено: {', '.join(result.failed_checks)}")
     if result.judge_error:
@@ -209,8 +292,15 @@ def print_result(result: ScenarioResult) -> None:
 
 def main() -> int:
     args = parse_args()
-    scenarios = select_scenarios(
+    # Сценарии с намеренными ошибками фикстур имеют смысл только офлайн;
+    # в живом прогоне не собираем их, чтобы не портить pass rate. Для
+    # --list показываем весь набор, чтобы сценарии были видны.
+    available_scenarios = scenarios_for_mode(
         load_scenarios(args.scenarios),
+        offline=args.offline or args.list,
+    )
+    scenarios = select_scenarios(
+        available_scenarios,
         args.only,
         args.limit,
     )
@@ -229,13 +319,39 @@ def main() -> int:
             )
         return 0
 
+    if args.offline:
+        missing_fixtures = [
+            scenario.id for scenario in scenarios if not scenario.fixture_configured
+        ]
+        if missing_fixtures:
+            print(
+                "❌ Для --offline нет фикстур у сценариев: "
+                + ", ".join(missing_fixtures)
+            )
+            return 2
+
     print(f"🚀 Прогон {len(scenarios)} сценариев")
-    print("   LLM и инструменты — реальные, без моков")
+    if args.offline:
+        print("   Режим: офлайн-фикстуры (YouTube не вызывается)")
+    else:
+        print("   Режим: живой YouTube, LLM и инструменты — реальные")
+
+    if args.reset_chroma:
+        print(f"🧹 Очищаю Chroma: {CHROMA_DIR}")
+        shutil.rmtree(CHROMA_DIR, ignore_errors=True)
 
     # Импорт здесь, чтобы `--list` не тянул ChromaDB, torch и инструменты.
     from youtube_rag.agent.graph import get_app
 
     app = get_app()
+
+    # Загрузка реранкера занимает несколько секунд. Прогреваем его до первого
+    # сценария, чтобы эта загрузка не попадала в тайминг этапа rerank.
+    from youtube_rag.rag.reranker import warmup as warmup_reranker
+
+    print("🔥 Прогреваю реранкер...")
+    warmup_reranker()
+
     judge_llm = None
     if args.judge:
         judge_llm = make_llm(temperature=0, model=JUDGE_MODEL)
@@ -250,7 +366,9 @@ def main() -> int:
         print(f"Вопрос: {scenario.prompt}")
         if scenario.history:
             print(f"История: {scenario.history}")
-        result, messages, log_text = run_scenario(app, scenario)
+        result, messages, log_text = run_scenario(
+            app, scenario, offline=args.offline
+        )
         result.trajectory = message_trajectory(messages)
         write_trace(traces_dir, scenario, log_text)
         if judge_llm is not None:
@@ -260,13 +378,33 @@ def main() -> int:
         print_result(result)
 
     summary = summarize(results)
-    paths = save_report(results, outdir)
+    paths = save_report(
+        results,
+        outdir,
+        model=LLM_MODEL,
+        mode="offline" if args.offline else "live",
+    )
 
     print("\n" + "=" * 60)
     print(
         f"📊 Rule pass rate: {summary['pass_rate']}% "
         f"({summary['passed']}/{summary['scored']})"
     )
+    expected_errors = sum(1 for result in results if result.expected_error_detail)
+    if expected_errors:
+        print(f"🧪 Ожидаемых ошибок фикстур: {expected_errors} (не infra)")
+    if summary["infra_failures"]:
+        print(
+            f"🧪 Инфраструктурных провалов: {summary['infra_failures']} "
+            f"({', '.join(summary['infra_scenarios'])})"
+        )
+        print(
+            f"📊 Rule без инфраструктурных сбоев: "
+            f"{summary['pass_rate_no_infra']}% "
+            f"({summary['passed_no_infra']}/{summary['scored_no_infra']})"
+        )
+    else:
+        print("🧪 Инфраструктурных провалов нет")
     if not args.judge:
         print("⚖️ Judge: отключён, метрика не считается")
     else:
@@ -293,8 +431,19 @@ def main() -> int:
     for check_name, stats in sorted(summary["by_check"].items()):
         print(f"   {check_name:16} {stats['passed']}/{stats['total']}")
 
+    if summary["stages"]:
+        print("Этапы (сумма по сценариям):")
+        for name, values in sorted(summary["stages"].items()):
+            label = STAGE_LABELS.get(name, name)
+            print(
+                f"   {label:16} {float(values['seconds']):7.1f} с "
+                f"({values['calls']} вызовов)"
+            )
+
     print(f"\nОтчёт: {paths['csv']}")
     print(f"Детали: {paths['json']}")
+    print(f"Ответы: {paths['answers']}")
+    print(f"Кейсы для офлайн-судьи: {paths['judge_cases']}")
     print(f"Трассы: {traces_dir}")
 
     if args.fail_under is not None and summary["pass_rate"] < args.fail_under:

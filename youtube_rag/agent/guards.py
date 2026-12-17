@@ -100,6 +100,15 @@ def _looks_like_error(text: str) -> bool:
     )
 
 
+def failed_index_video_ids(messages: Sequence[BaseMessage]) -> set[str]:
+    """Возвращает видео, индексация которых завершилась ошибкой.
+
+    Такие ID нельзя пробовать снова и снова: при 429/сетевом сбое полезнее
+    перейти к следующему видео из выдачи.
+    """
+    return set(attempted_video_ids(messages)) - indexed_video_ids(messages)
+
+
 def indexed_video_ids(messages: Sequence[BaseMessage]) -> set[str]:
     """Возвращает видео, которые успешно проиндексированы.
 

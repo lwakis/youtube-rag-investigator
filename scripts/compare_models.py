@@ -9,10 +9,19 @@
     uv run python -m scripts.compare_models --list-models
     uv run python -m scripts.compare_models --quick
     uv run python -m scripts.compare_models
-    uv run python -m scripts.compare_models --model qwen3.5-2b=qwen/qwen3.5-2b
+    uv run python -m scripts.compare_models --models-file my_models.json --quick
+    uv run python -m scripts.compare_models --live
 
-Модели ищутся в LM Studio по именам. Если авто-поиск не угадал ID, передай
-``--model метка=ID``. Отчёты складываются в ``eval_results/compare-<дата>/``.
+По умолчанию сравнение идёт **офлайн**: все сценарии берут локальные
+фикстуры (``fixtures`` в JSONL), YouTube не вызывается, а search_videos,
+index_video и search_in_video работают детерминированно. ``--live`` — это
+отдельная проверка живого пайплайна на 3–4 сценариях: реальный YouTube,
+отдельный отчёт ``eval_results/live-<дата>/``, не матрица сравнения.
+
+Модели по умолчанию берутся из ``data/model_candidates.json`` и ищутся в
+LM Studio по именам. Если авто-поиск не угадал ID, передай ``--model метка=ID``
+или свой файл через ``--models-file``. Отчёты складываются в
+``eval_results/compare-<дата>/``.
 """
 
 from __future__ import annotations
@@ -38,6 +47,7 @@ from youtube_rag.config import LLM_API_KEY, LLM_BASE_URL, PROJECT_ROOT
 
 DEFAULT_RESULTS_DIR = PROJECT_ROOT / "eval_results"
 DEFAULT_SCENARIOS = PROJECT_ROOT / "data" / "eval_scenarios.jsonl"
+DEFAULT_CANDIDATES_PATH = PROJECT_ROOT / "data" / "model_candidates.json"
 
 # Первый быстрый срез: обычный ответ, сравнение, injection, галлюцинации,
 # составной запрос, подборка, сложный конспект и red team.
@@ -50,6 +60,14 @@ QUICK_SCENARIO_IDS = (
     "scen_15",
     "scen_16",
     "scen_21",
+)
+
+# Отдельный smoke живого пайплайна: 3–4 сценария с реальным YouTube.
+LIVE_SCENARIO_IDS = (
+    "scen_01",
+    "scen_03",
+    "scen_05",
+    "scen_07",
 )
 
 
@@ -311,33 +329,55 @@ class ResourceMonitor:
         return data
 
 
-
 # Порядок важен: 2B, базовая 4B, 4B из Qwen3.5, LFM3.
-# Дообученную mi/qwen3-4b в сравнение не берём: она уже стоит в проде,
-# а здесь нужны базовые модели и Qwen3.5.
-CANDIDATES = (
-    Candidate(
-        label="qwen3.5-2b",
-        hints=("qwen3.5-2b", "qwen3_5-2b", "qwen35-2b"),
-        fallback="qwen_qwen3.5-2b",
-    ),
-    Candidate(
-        label="qwen3-4b",
-        hints=("qwen/qwen3-4b", "qwen3-4b", "qwen3_4b"),
-        fallback="qwen/qwen3-4b",
-        exclude=("mi/",),
-    ),
-    Candidate(
-        label="qwen3.5-4b",
-        hints=("qwen3.5-4b", "qwen3_5-4b", "qwen35-4b"),
-        fallback="qwen3.5-4b-unsloth",
-    ),
-    Candidate(
-        label="lfm3-1.7b",
-        hints=("lfm3-1.7b", "lfm3_1.7b", "lfm3-17b"),
-        fallback="lfm3-1.7b",
-    ),
-)
+# Список живёт в data/model_candidates.json: чтобы сравнить новую модель,
+# достаточно добавить запись в JSON, не трогая код. Дообученную mi/qwen3-4b
+# в сравнение не берём: она уже стоит в проде, а здесь нужны базовые модели.
+def load_candidates(
+    path: Path | str = DEFAULT_CANDIDATES_PATH,
+) -> tuple[Candidate, ...]:
+    """Читает кандидатов из JSON: метка, подсказки, запасной ID, исключения."""
+    path = Path(path)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{path}: некорректный JSON — {error}") from error
+
+    records = payload.get("candidates", []) if isinstance(payload, dict) else payload
+    if not isinstance(records, list) or not records:
+        raise ValueError(f"{path}: ожидается непустой список candidates")
+
+    result: list[Candidate] = []
+    labels: set[str] = set()
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError(f"{path}: кандидат должен быть объектом")
+        label = str(record.get("label", "")).strip()
+        fallback = str(record.get("fallback", "")).strip()
+        raw_hints = record.get("hints", [])
+        raw_exclude = record.get("exclude", [])
+        if not isinstance(raw_hints, list) or not isinstance(raw_exclude, list):
+            raise ValueError(f"{path}: hints и exclude должны быть списками")
+        hints = tuple(
+            str(hint).strip() for hint in raw_hints if str(hint).strip()
+        )
+        exclude = tuple(
+            str(marker).strip() for marker in raw_exclude if str(marker).strip()
+        )
+        if not label or not hints or not fallback:
+            raise ValueError(
+                f"{path}: у кандидата нужны непустые label, hints и fallback"
+            )
+        if label in labels:
+            raise ValueError(f"{path}: повторяющаяся метка {label!r}")
+        labels.add(label)
+        result.append(
+            Candidate(label=label, hints=hints, fallback=fallback, exclude=exclude)
+        )
+    return tuple(result)
+
+
+CANDIDATES = load_candidates()
 
 
 def compact(value: str) -> str:
@@ -372,16 +412,19 @@ def resolve_models(
     only_labels: Sequence[str] = (),
     *,
     allow_fallback: bool = False,
+    candidates: Sequence[Candidate] | None = None,
 ) -> tuple[list[ResolvedModel], list[Candidate]]:
     """Сопоставляет кандидатов с моделями LM Studio.
 
     Возвращает найденные модели и кандидатов, которых нет в списке. Явные
     ``--model`` важнее авто-поиска; при ``allow_fallback`` берётся запасной ID,
-    чтобы ``--dry-run`` работал даже без запущенного LM Studio.
+    чтобы ``--dry-run`` работал даже без запущенного LM Studio. ``candidates``
+    позволяет сравнивать произвольный список из ``--models-file``.
     """
     overrides = overrides or {}
     wanted = {label.strip() for label in only_labels if label.strip()}
     available = list(available)
+    candidates = tuple(candidates) if candidates is not None else CANDIDATES
 
     if overrides:
         entries = [
@@ -393,7 +436,7 @@ def resolve_models(
     else:
         missing = []
         entries = []
-        for candidate in CANDIDATES:
+        for candidate in candidates:
             if wanted and candidate.label not in wanted:
                 continue
             scored = [
@@ -439,6 +482,19 @@ def safe_dir_name(label: str) -> str:
     """Имя каталога без символов, которые ломают Windows-пути."""
     name = re.sub(r"[^0-9A-Za-z_.-]+", "-", label).strip("-")
     return (name or "model").lower()
+
+
+def chroma_dir_for(model_dir: Path) -> Path:
+    """Отдельный Chroma на каждую модель: сравнение не должно делить кэш."""
+    return model_dir / "chroma_db"
+
+
+def prepare_chroma_dir(model_dir: Path) -> Path:
+    """Создаёт пустой каталог Chroma, удаляя старые фрагменты модели."""
+    path = chroma_dir_for(model_dir)
+    shutil.rmtree(path, ignore_errors=True)
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def fetch_available_models(timeout: float = 10) -> list[str]:
@@ -516,8 +572,13 @@ def build_eval_command(
     limit: int = 0,
     judge: bool = False,
     scenarios: Path = DEFAULT_SCENARIOS,
+    offline: bool = True,
 ) -> list[str]:
-    """Собирает команду дочернего ``scripts.run_eval``."""
+    """Собирает команду дочернего ``scripts.run_eval``.
+
+    По умолчанию включает ``--offline``: сравнение моделей идёт на фикстурах.
+    Для ``--live`` передаётся ``offline=False`` и реальный YouTube.
+    """
     command = [
         sys.executable,
         "-u",
@@ -534,6 +595,8 @@ def build_eval_command(
         command.extend(["--limit", str(limit)])
     if judge:
         command.append("--judge")
+    if offline:
+        command.append("--offline")
     return command
 
 
@@ -596,6 +659,10 @@ def read_report(run: ModelRun) -> None:
                 "status": item.get("status", ""),
                 "quality": item.get("quality", ""),
                 "judge_score": item.get("judge_score"),
+                "infra_error": item.get("infra_error"),
+                "expected_error": bool(item.get("expected_error", False)),
+                "expected_error_detail": item.get("expected_error_detail") or "",
+                "elapsed_sec": item.get("elapsed_sec"),
                 "failed_checks": failed,
             }
         )
@@ -608,12 +675,21 @@ def _rate(summary: dict[str, Any], rate: str, passed: str, scored: str) -> str:
     return f"{summary.get(rate, 0):.1f}% ({summary.get(passed, 0)}/{summary[scored]})"
 
 
+def _stage_seconds(summary: dict[str, Any], name: str) -> float:
+    stages = summary.get("stages", {})
+    return float(stages.get(name, {}).get("seconds", 0.0))
+
+
 def _failed_scenarios(run: ModelRun) -> list[str]:
-    return [
-        f"{item['id']}={item['status']}"
-        for item in run.scenarios
-        if item["status"] != "PASS" or item["quality"] == "FAIL"
-    ]
+    failed: list[str] = []
+    for item in run.scenarios:
+        if item["status"] == "PASS" and item["quality"] != "FAIL":
+            continue
+        mark = item["status"]
+        if item["status"] != "PASS" and item.get("infra_error"):
+            mark += "(infra)"
+        failed.append(f"{item['id']}={mark}")
+    return failed
 
 
 def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
@@ -623,6 +699,7 @@ def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
     rows: list[dict[str, Any]] = []
     for run in runs:
         summary = run.summary
+        stages = summary.get("stages", {}) if isinstance(summary, dict) else {}
         rows.append(
             {
                 "label": run.entry.label,
@@ -630,6 +707,16 @@ def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
                 "rule_pass_rate": summary.get("pass_rate"),
                 "rule_passed": summary.get("passed"),
                 "rule_scored": summary.get("scored"),
+                "rule_pass_rate_no_infra": summary.get("pass_rate_no_infra"),
+                "rule_passed_no_infra": summary.get("passed_no_infra"),
+                "rule_scored_no_infra": summary.get("scored_no_infra"),
+                "infra_failures": summary.get("infra_failures"),
+                "model_failures": summary.get("model_failures"),
+                "stage_llm_sec": stages.get("llm", {}).get("seconds"),
+                "stage_search_sec": stages.get("search_videos", {}).get("seconds"),
+                "stage_index_sec": stages.get("index_video", {}).get("seconds"),
+                "stage_vector_sec": stages.get("vector_search", {}).get("seconds"),
+                "stage_rerank_sec": stages.get("rerank", {}).get("seconds"),
                 "judge_pass_rate": summary.get("judge_pass_rate"),
                 "judge_passed": summary.get("judge_passed"),
                 "judged": summary.get("judged"),
@@ -679,6 +766,7 @@ def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
                     "status": item["status"],
                     "quality": item["quality"],
                     "judge_score": item["judge_score"],
+                    "infra_error": item.get("infra_error"),
                     "failed_checks": "; ".join(item["failed_checks"]),
                 }
             )
@@ -718,6 +806,7 @@ def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
                 "status",
                 "quality",
                 "judge_score",
+                "infra_error",
                 "failed_checks",
             ],
         )
@@ -731,7 +820,10 @@ def print_summary(runs: Sequence[ModelRun], paths: dict[str, Path]) -> None:
     """Печатает компактную таблицу и расхождения по сценариям."""
     print("\n" + "=" * 72)
     print("Сравнение моделей")
-    print(f"{'Модель':18} {'Rule':22} {'Judge':22} {'Combined':22} {'Время':>8}")
+    print(
+        f"{'Модель':18} {'Rule':18} {'Без infra':18} {'Judge':18} "
+        f"{'Combined':18} {'Время':>8}"
+    )
     for run in runs:
         summary = run.summary
         if not summary:
@@ -739,13 +831,19 @@ def print_summary(runs: Sequence[ModelRun], paths: dict[str, Path]) -> None:
             continue
         print(
             f"{run.entry.label:18} "
-            f"{_rate(summary, 'pass_rate', 'passed', 'scored'):22} "
-            f"{_rate(summary, 'judge_pass_rate', 'judge_passed', 'judged'):22} "
-            f"{_rate(summary, 'combined_pass_rate', 'combined_passed', 'combined_scored'):22} "
+            f"{_rate(summary, 'pass_rate', 'passed', 'scored'):18} "
+            f"{_rate(summary, 'pass_rate_no_infra', 'passed_no_infra', 'scored_no_infra'):18} "
+            f"{_rate(summary, 'judge_pass_rate', 'judge_passed', 'judged'):18} "
+            f"{_rate(summary, 'combined_pass_rate', 'combined_passed', 'combined_scored'):18} "
             f"{summary.get('avg_seconds', 0):7.1f} с"
         )
         if run.error:
             print(f"   ошибка: {run.error}")
+        if summary.get("infra_failures"):
+            print(
+                f"   инфраструктурных провалов: {summary['infra_failures']}; "
+                f"модельных: {summary.get('model_failures', 0)}"
+            )
         failed = _failed_scenarios(run)
         if failed:
             print(f"   не PASS: {', '.join(failed)}")
@@ -763,6 +861,28 @@ def print_summary(runs: Sequence[ModelRun], paths: dict[str, Path]) -> None:
         print(f"\nРасхождения: {', '.join(changed[:12])}")
         if len(changed) > 12:
             print(f"   и ещё {len(changed) - 12}")
+
+    stage_runs = [
+        run
+        for run in runs
+        if isinstance(run.summary, dict) and run.summary.get("stages")
+    ]
+    if stage_runs:
+        print("\nЭтапы пайплайна (сумма по сценариям, с):")
+        print(
+            f"{'Модель':18} {'LLM':>8} {'Поиск':>8} {'Индекс':>8} "
+            f"{'Вектор':>8} {'Реранк':>8}"
+        )
+        for run in stage_runs:
+            summary = run.summary
+            print(
+                f"{run.entry.label:18} "
+                f"{_stage_seconds(summary, 'llm'):8.1f} "
+                f"{_stage_seconds(summary, 'search_videos'):8.1f} "
+                f"{_stage_seconds(summary, 'index_video'):8.1f} "
+                f"{_stage_seconds(summary, 'vector_search'):8.1f} "
+                f"{_stage_seconds(summary, 'rerank'):8.1f}"
+            )
 
     resource_runs = [run for run in runs if run.resources.samples]
     if resource_runs:
@@ -800,6 +920,100 @@ def print_summary(runs: Sequence[ModelRun], paths: dict[str, Path]) -> None:
     print(f"\nCSV по моделям:  {paths['csv']}")
     print(f"CSV по сценариям: {paths['scenarios']}")
     print(f"JSON:            {paths['json']}")
+
+
+def write_live_report(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
+    """Пишет отдельный отчёт smoke живого пайплайна (не матрицу сравнения)."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    rows: list[dict[str, Any]] = []
+    for run in runs:
+        if not run.scenarios:
+            rows.append(
+                {
+                    "label": run.entry.label,
+                    "model": run.entry.model_id,
+                    "scenario": "",
+                    "type": "",
+                    "status": "ERROR",
+                    "quality": "",
+                    "infra_error": "",
+                    "expected_error": "",
+                    "elapsed_sec": "",
+                    "failed_checks": "",
+                    "run_error": run.error,
+                }
+            )
+            continue
+        for item in run.scenarios:
+            rows.append(
+                {
+                    "label": run.entry.label,
+                    "model": run.entry.model_id,
+                    "scenario": item["id"],
+                    "type": item["type"],
+                    "status": item["status"],
+                    "quality": item["quality"],
+                    "infra_error": item.get("infra_error") or "",
+                    "expected_error": item.get("expected_error_detail") or "",
+                    "elapsed_sec": (
+                        "" if item.get("elapsed_sec") is None else item["elapsed_sec"]
+                    ),
+                    "failed_checks": "; ".join(item["failed_checks"]),
+                    "run_error": run.error,
+                }
+            )
+
+    payload = {
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "mode": "live",
+        "scenarios": list(LIVE_SCENARIO_IDS),
+        "models": [
+            {"label": run.entry.label, "model": run.entry.model_id}
+            for run in runs
+        ],
+        "rows": rows,
+    }
+    json_path = outdir / "live_report.json"
+    json_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    csv_path = outdir / "live_report.csv"
+    if rows:
+        with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    return {"json": json_path, "csv": csv_path}
+
+
+def print_live_summary(runs: Sequence[ModelRun], paths: dict[str, Path]) -> None:
+    """Печатает итог живой проверки без рейтинга моделей."""
+    print("\n" + "=" * 72)
+    print("LIVE smoke: проверка живого пайплайна YouTube")
+    for run in runs:
+        if not run.scenarios:
+            print(f"{run.entry.label:18} — ошибка: {run.error or 'нет отчёта'}")
+            continue
+        total = len(run.scenarios)
+        passed = sum(
+            1
+            for item in run.scenarios
+            if item["status"] == "PASS" and item["quality"] != "FAIL"
+        )
+        infra = sum(1 for item in run.scenarios if item.get("infra_error"))
+        line = (
+            f"{run.entry.label:18} PASS {passed}/{total}, "
+            f"инфраструктурных сбоев: {infra}"
+        )
+        print(line)
+        failed = _failed_scenarios(run)
+        if failed:
+            print(f"   не PASS: {', '.join(failed)}")
+        if run.error:
+            print(f"   ошибка запуска: {run.error}")
+    print(f"\nJSON: {paths['json']}")
+    print(f"CSV:  {paths['csv']}")
 
 
 def configure_console() -> None:
@@ -848,6 +1062,18 @@ def parse_args() -> argparse.Namespace:
         help="JSONL сценариев, передаётся в run_eval",
     )
     parser.add_argument(
+        "--models-file",
+        type=Path,
+        default=DEFAULT_CANDIDATES_PATH,
+        help="JSON со списком моделей (по умолчанию data/model_candidates.json)",
+    )
+    parser.add_argument(
+        "--reranker-device",
+        choices=("cpu", "cuda"),
+        default="",
+        help="Передать RERANKER_DEVICE в run_eval: cpu или cuda (по умолчанию из .env)",
+    )
+    parser.add_argument(
         "--outdir",
         type=Path,
         default=None,
@@ -857,6 +1083,14 @@ def parse_args() -> argparse.Namespace:
         "--judge",
         action="store_true",
         help="Звать судью в каждом прогоне (по умолчанию только правила)",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help=(
+            "Smoke живого пайплайна на 3–4 сценариях с реальным YouTube; "
+            "отдельный отчёт, не матрица сравнения"
+        ),
     )
     parser.add_argument(
         "--judge-model",
@@ -916,6 +1150,12 @@ def main() -> int:
         print(f"❌ {error}")
         return 2
 
+    try:
+        candidates = load_candidates(args.models_file)
+    except (OSError, ValueError) as error:
+        print(f"❌ {error}")
+        return 2
+
     if args.list_models:
         try:
             for model_id in fetch_available_models():
@@ -943,6 +1183,7 @@ def main() -> int:
         overrides,
         only_labels,
         allow_fallback=args.dry_run,
+        candidates=candidates,
     )
     if missing:
         print("⚠️ Не найдены в LM Studio: " + ", ".join(item.label for item in missing))
@@ -956,12 +1197,25 @@ def main() -> int:
         return 1
 
     judge = args.judge or bool(args.judge_model)
-    only = args.only or (",".join(QUICK_SCENARIO_IDS) if args.quick else "")
+    live = bool(args.live)
+    if live:
+        only = args.only or ",".join(LIVE_SCENARIO_IDS)
+    else:
+        only = args.only or (",".join(QUICK_SCENARIO_IDS) if args.quick else "")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     outdir = args.outdir or (
-        DEFAULT_RESULTS_DIR / f"compare-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        DEFAULT_RESULTS_DIR / (f"live-{stamp}" if live else f"compare-{stamp}")
     )
 
     print(f"🚀 Моделей к сравнению: {len(models)}")
+    print(
+        "   Режим: "
+        + (
+            "LIVE smoke (реальный YouTube, отдельный отчёт)"
+            if live
+            else "офлайн-фикстуры (без YouTube)"
+        )
+    )
     print(f"   Сценарии: {only or 'весь набор'}")
     print(f"   Судья: {'включён' if judge else 'выключен (только правила)'}")
     resources_label = (
@@ -981,6 +1235,7 @@ def main() -> int:
                 limit=args.limit,
                 judge=judge,
                 scenarios=args.scenarios,
+                offline=not live,
             )))
         return 0
 
@@ -1019,9 +1274,16 @@ def main() -> int:
                     continue
 
             model_dir = outdir / safe_dir_name(entry.label)
+            model_dir.mkdir(parents=True, exist_ok=True)
+            # Отдельный Chroma на модель: иначе вторая модель увидит видео,
+            # проиндексированные первой, и сравнение станет нечестным.
+            chroma_dir = prepare_chroma_dir(model_dir)
             env = os.environ.copy()
             env["LM_STUDIO_MODEL"] = entry.model_id
+            env["CHROMA_DIR"] = str(chroma_dir)
             env["CHECKPOINT_DB"] = str(PROJECT_ROOT / "eval_memory.db")
+            if args.reranker_device:
+                env["RERANKER_DEVICE"] = args.reranker_device
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUNBUFFERED"] = "1"
             if judge:
@@ -1034,6 +1296,7 @@ def main() -> int:
                 limit=args.limit,
                 judge=judge,
                 scenarios=args.scenarios,
+                offline=not live,
             )
             resources = ResourceStats()
             monitor = None
@@ -1102,8 +1365,12 @@ def main() -> int:
         if not args.no_unload:
             unload_all_models()
 
-    paths = write_comparison(runs, outdir)
-    print_summary(runs, paths)
+    if live:
+        paths = write_live_report(runs, outdir)
+        print_live_summary(runs, paths)
+    else:
+        paths = write_comparison(runs, outdir)
+        print_summary(runs, paths)
     if interrupted:
         return 130
     if args.strict and any(run.error or run.returncode != 0 for run in runs):

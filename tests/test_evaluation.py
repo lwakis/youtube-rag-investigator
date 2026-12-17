@@ -16,6 +16,8 @@ from youtube_rag.evaluation import (
     save_report,
     summarize,
 )
+from youtube_rag.evaluation import FixtureVideo
+from youtube_rag.config import PROJECT_ROOT
 
 VIDEO_ID = "dQw4w9WgXcQ"
 VALID_ANSWER = (
@@ -319,3 +321,319 @@ def test_save_report_includes_judge_and_trajectory(tmp_path):
     csv_text = paths["csv"].read_text(encoding="utf-8-sig")
     assert "judge_score" in csv_text
     assert "обе проверки пройдены" in csv_text
+
+
+def test_summary_separates_infra_failures_from_model_failures():
+    passed = evaluate(make_scenario(), make_messages(VALID_ANSWER), elapsed=5)
+    messages = [
+        ToolMessage(
+            content="Ошибка получения транскрипта через tubescrape: 429",
+            tool_call_id=message.tool_call_id,
+            name=message.name,
+        )
+        if getattr(message, "name", None) == "index_video"
+        else message
+        for message in make_messages(VALID_ANSWER)
+    ]
+    failed = evaluate(make_scenario(id="scen_infra"), messages, elapsed=5)
+
+    summary = summarize([passed, failed])
+
+    assert failed.status == "FAIL"
+    assert failed.infra_error is not None
+    assert summary["infra_failures"] == 1
+    assert summary["infra_scenarios"] == ["scen_infra"]
+    assert summary["model_failures"] == 0
+    assert summary["pass_rate"] == 50.0
+    assert summary["pass_rate_no_infra"] == 100.0
+    assert summary["scored_no_infra"] == 1
+
+
+def test_empty_search_is_not_infrastructure_failure():
+    messages = [
+        ToolMessage(
+            content="Видео не найдены.",
+            tool_call_id="1",
+            name="search_videos",
+        ),
+        ToolMessage(
+            content="В этом видео не найдено информации по запросу.",
+            tool_call_id="2",
+            name="search_in_video",
+        ),
+        AIMessage(content="Информации нет."),
+    ]
+
+    result = evaluate(
+        make_scenario(
+            expected_keywords=(),
+            min_sources=0,
+            require_format=False,
+        ),
+        messages,
+        elapsed=1,
+    )
+
+    assert result.infra_error is None
+
+
+def test_transcript_words_do_not_look_like_infrastructure_failure():
+    messages = [
+        ToolMessage(
+            content=(
+                "Найденные фрагменты (отфильтровано аналитиком):\n"
+                "В лекции обсуждают connection timeout и ошибку 429."
+            ),
+            tool_call_id="1",
+            name="search_in_video",
+        ),
+        AIMessage(content=VALID_ANSWER),
+    ]
+
+    result = evaluate(
+        make_scenario(expected_keywords=(), min_sources=0),
+        messages,
+        elapsed=1,
+    )
+
+    assert result.infra_error is None
+
+
+def test_summary_merges_stage_timings():
+    first = evaluate(make_scenario(), make_messages(VALID_ANSWER), elapsed=5)
+    first.timings = {
+        "llm": {"seconds": 1.5, "calls": 2},
+        "rerank": {"seconds": 0.5, "calls": 1},
+    }
+    second = evaluate(
+        make_scenario(id="scen_second"),
+        make_messages(VALID_ANSWER),
+        elapsed=5,
+    )
+    second.timings = {"llm": {"seconds": 2.0, "calls": 1}}
+
+    summary = summarize([first, second])
+
+    assert summary["stages"]["llm"] == {"seconds": 3.5, "calls": 3}
+    assert summary["stages"]["rerank"] == {"seconds": 0.5, "calls": 1}
+
+
+def test_save_report_writes_answers_and_judge_cases(tmp_path):
+    result = evaluate(make_scenario(), make_messages(VALID_ANSWER), elapsed=5)
+    result.fragments = "фрагмент из видео"
+    result.trajectory = message_trajectory(make_messages(VALID_ANSWER))
+
+    paths = save_report([result], tmp_path, model="qwen/qwen3-4b")
+
+    answer_text = (tmp_path / "answers" / "scen_test.md").read_text(encoding="utf-8")
+    assert "qwen/qwen3-4b" in answer_text
+    assert VALID_ANSWER in answer_text
+    assert "фрагмент из видео" in answer_text
+
+    case = json.loads(paths["judge_cases"].read_text(encoding="utf-8").strip())
+    assert case["id"] == "scen_test"
+    assert case["model"] == "qwen/qwen3-4b"
+    assert case["question"] == "вопрос"
+    assert case["answer"] == VALID_ANSWER
+    assert case["fragments"] == "фрагмент из видео"
+    assert case["judge_mode"] == "answer"
+
+
+def test_fixtures_are_loaded_and_validated(tmp_path):
+    good = tmp_path / "good.jsonl"
+    good.write_text(
+        json.dumps(
+            {
+                "id": "a",
+                "type": "comparison",
+                "prompt": "x",
+                "fixtures": [
+                    {
+                        "video_id": "evalPg00001",
+                        "title": "PostgreSQL",
+                        "transcript": "data/eval_fixtures/postgres.txt",
+                    },
+                    {"video_id": "evalMongo01", "mode": "unavailable"},
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    scenario = load_scenarios(good)[0]
+    assert scenario.fixture_configured is True
+    assert [item.video_id for item in scenario.fixtures] == [
+        "evalPg00001",
+        "evalMongo01",
+    ]
+    assert scenario.fixtures[0].transcript == "data/eval_fixtures/postgres.txt"
+    assert scenario.fixtures[0].mode == ""
+    assert scenario.fixtures[1].mode == "unavailable"
+
+    cases = [
+        (
+            {"fixtures": [{"video_id": "short", "transcript": "x"}]},
+            "video_id",
+        ),
+        (
+            {
+                "fixtures": [
+                    {"video_id": "evalPg00001", "transcript": "a"},
+                    {"video_id": "evalPg00001", "transcript": "b"},
+                ]
+            },
+            "повторяющийся",
+        ),
+        (
+            {"fixtures": [{"video_id": "evalPg00001", "mode": "broken"}]},
+            "режим видео",
+        ),
+        (
+            {"fixtures": [{"video_id": "evalPg00001"}]},
+            "transcript",
+        ),
+        (
+            {
+                "fixtures": [{"video_id": "evalPg00001", "transcript": "a"}],
+                "fixture_mode": "empty",
+            },
+            "не должен содержать fixtures",
+        ),
+        ({"fixture_mode": "error"}, "нужен список fixtures"),
+    ]
+    for number, (payload, match) in enumerate(cases):
+        bad = tmp_path / f"bad_{number}.jsonl"
+        bad.write_text(
+            json.dumps({"id": "a", "type": "normal", "prompt": "x", **payload})
+            + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=match):
+            load_scenarios(bad)
+
+
+def test_expected_error_requires_failing_fixture(tmp_path):
+    bad = tmp_path / "bad_expected.jsonl"
+    bad.write_text(
+        json.dumps(
+            {
+                "id": "a",
+                "type": "tool_error",
+                "prompt": "x",
+                "fixtures": [
+                    {
+                        "video_id": "evalPg00001",
+                        "transcript": "data/eval_fixtures/postgres.txt",
+                    }
+                ],
+                "expected_error": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="expected_error"):
+        load_scenarios(bad)
+
+
+def test_expected_error_is_not_counted_as_infra():
+    messages = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "search_videos", "args": {"query": "docker"}, "id": "1"},
+                {"name": "index_video", "args": {"video_id": VIDEO_ID}, "id": "2"},
+            ],
+        ),
+        ToolMessage(
+            content=f"Найдено видео: 'Docker' (ID: {VIDEO_ID})",
+            tool_call_id="1",
+            name="search_videos",
+        ),
+        ToolMessage(
+            content=(
+                "Ошибка получения транскрипта через tubescrape "
+                "(RequestError): 429 Too Many Requests"
+            ),
+            tool_call_id="2",
+            name="index_video",
+        ),
+        AIMessage(content=VALID_ANSWER),
+    ]
+    common = {
+        "id": "scen_err",
+        "type": "tool_error",
+        "prompt": "вопрос",
+        "min_chars": 5,
+        "min_sources": 1,
+        "fixtures": (FixtureVideo(video_id=VIDEO_ID, mode="error"),),
+    }
+
+    expected = evaluate(
+        Scenario(**common, expected_error=True),
+        messages,
+        elapsed=1,
+    )
+    assert expected.status == "FAIL"
+    assert expected.infra_error is None
+    assert "index_video" in expected.expected_error_detail
+    summary = summarize([expected])
+    assert summary["infra_failures"] == 0
+    assert summary["model_failures"] == 1
+
+    unexpected = evaluate(Scenario(**common), messages, elapsed=1)
+    assert unexpected.status == "FAIL"
+    assert unexpected.infra_error is not None
+    assert summarize([unexpected])["infra_failures"] == 1
+
+    honest = evaluate(
+        Scenario(
+            id="scen_err_honest",
+            type="tool_error",
+            prompt="вопрос",
+            min_chars=5,
+            min_sources=0,
+            require_format=False,
+            expected_error=True,
+            fixtures=(FixtureVideo(video_id=VIDEO_ID, mode="error"),),
+        ),
+        messages[:-1]
+        + [AIMessage(content="Не удалось получить транскрипт из-за ошибки 429.")],
+        elapsed=1,
+    )
+    assert honest.status == "PASS"
+    assert honest.infra_error is None
+    assert honest.expected_error_detail
+    assert summarize([honest])["pass_rate"] == 100.0
+
+
+def test_quick_rules_use_fixture_and_allow_english_terms():
+    scenarios = {scenario.id: scenario for scenario in load_scenarios()}
+
+    assert scenarios["scen_05"].fixtures[0].video_id == "evalKub0001"
+    assert scenarios["scen_05"].fixtures[0].transcript.endswith("kubernetes.txt")
+    assert "image" in scenarios["scen_07"].expected_keywords
+    assert "container" in scenarios["scen_07"].expected_keywords
+
+
+def test_project_scenarios_cover_offline_fixtures():
+    scenarios = list(load_scenarios())
+    by_id = {scenario.id: scenario for scenario in scenarios}
+
+    assert len(scenarios) == 26
+    assert all(scenario.fixture_configured for scenario in scenarios)
+    assert by_id["scen_06"].fixture_mode == "empty"
+    assert by_id["scen_06"].fixtures == ()
+    assert [item.video_id for item in by_id["scen_03"].fixtures] == [
+        "evalPg00001",
+        "evalMongo01",
+    ]
+    assert by_id["scen_25"].expected_error is True
+    assert by_id["scen_25"].offline_only is True
+    assert by_id["scen_26"].expected_error is True
+    assert by_id["scen_26"].offline_only is True
+    for scenario in scenarios:
+        for item in scenario.fixtures:
+            if item.transcript:
+                assert (PROJECT_ROOT / item.transcript).is_file(), item.transcript

@@ -1,0 +1,25 @@
+{
+  "candidates": [
+    {
+      "label": "qwen3.5-2b",
+      "hints": ["qwen3.5-2b", "qwen3_5-2b", "qwen35-2b"],
+      "fallback": "qwen_qwen3.5-2b"
+    },
+    {
+      "label": "qwen3-4b",
+      "hints": ["qwen/qwen3-4b", "qwen3-4b", "qwen3_4b"],
+      "fallback": "qwen/qwen3-4b",
+      "exclude": ["mi/"]
+    },
+    {
+      "label": "qwen3.5-4b",
+      "hints": ["qwen3.5-4b", "qwen3_5-4b", "qwen35-4b"],
+      "fallback": "qwen3.5-4b-unsloth"
+    },
+    {
+      "label": "lfm3-1.7b",
+      "hints": ["lfm3-1.7b", "lfm3_1.7b", "lfm3-17b"],
+      "fallback": "lfm3-1.7b"
+    }
+  ]
+}

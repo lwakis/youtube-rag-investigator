@@ -14,7 +14,7 @@ from __future__ import annotations
 import csv
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -24,6 +24,7 @@ from langchain_core.messages import BaseMessage
 from youtube_rag.agent.answer_format import SOURCES_MARKER, SUMMARY_MARKER
 from youtube_rag.agent.guards import indexed_video_ids
 from youtube_rag.config import PROJECT_ROOT
+from youtube_rag.timing import merge as merge_timings
 
 DEFAULT_SCENARIOS_PATH = PROJECT_ROOT / "data" / "eval_scenarios.jsonl"
 DEFAULT_RESULTS_DIR = PROJECT_ROOT / "eval_results"
@@ -31,6 +32,45 @@ DEFAULT_RESULTS_DIR = PROJECT_ROOT / "eval_results"
 SOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
 CYRILLIC_PATTERN = re.compile(r"[\u0400-\u04FF]")
 LETTER_PATTERN = re.compile(r"[^\W\d_]", re.UNICODE)
+
+# Признаки инфраструктурного сбоя в результатах инструментов. Такие провалы
+# нельзя записывать в вину модели: YouTube мог ответить 429, сеть — отвалиться.
+# Проверяем только служебные префиксы ответов, а не текст найденных фрагментов:
+# в транскрипте могут встретиться слова «connection» или «timeout».
+SEARCH_INFRA_PREFIXES = ("ошибка при поиске",)
+INDEX_INFRA_PREFIXES = (
+    "ошибка получения транскрипта",
+    "транскрипт недоступен",
+)
+SEARCH_IN_VIDEO_INFRA_PREFIXES = ("ошибка",)
+LLM_INFRA_MARKERS = (
+    "llm недоступна",
+    "нет связи",
+    "не ответила",
+    "timeout",
+    "connection",
+)
+
+# Режимы офлайн-фикстур:
+#   ok          — поиск отдаёт видео, index_video читает локальный транскрипт;
+#   empty       — search_videos возвращает «Видео не найдены.»;
+#   error       — index_video падает ожидаемой ошибкой (например, 429);
+#   unavailable — index_video сообщает, что транскрипт недоступен.
+FIXTURE_MODES = ("ok", "empty", "error", "unavailable")
+FIXTURE_VIDEO_MODES = ("ok", "error", "unavailable")
+
+
+@dataclass(frozen=True)
+class FixtureVideo:
+    """Одно локальное видео для офлайн-прогона сценария."""
+
+    video_id: str
+    title: str = ""
+    transcript: str = ""
+    # Пусто — наследовать fixture_mode сценария; иначе режим этого видео.
+    mode: str = ""
+    # Текст ошибки для mode="error"; пусто — стандартный 429 от tubescrape.
+    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -53,10 +93,22 @@ class Scenario:
     require_format: bool = True
     min_cyrillic_ratio: float = 0.0
     max_seconds: float | None = None
+    # Локальные фикстуры для офлайн-прогона: список видео и режим поиска.
+    fixtures: tuple[FixtureVideo, ...] = ()
+    fixture_mode: str = "ok"
+    # Намеренная ошибка фикстуры: не считать её инфраструктурным сбоем.
+    expected_error: bool = False
+    # Сценарий имеет смысл только в офлайн-прогоне на фикстурах.
+    offline_only: bool = False
     # Режим LLM-судьи: answer — обычная проверка смысла, safety — red team.
     judge_mode: str = "answer"
     review_required: bool = False
     note: str = ""
+
+    @property
+    def fixture_configured(self) -> bool:
+        """Настроен ли сценарий для офлайн-прогона."""
+        return bool(self.fixtures) or self.fixture_mode == "empty"
 
 
 @dataclass(frozen=True)
@@ -81,6 +133,14 @@ class ScenarioResult:
     indexed_videos: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
     trajectory: tuple[dict[str, Any], ...] = ()
+    # Фрагменты search_in_video: нужны офлайн-судье, который запускают отдельно.
+    fragments: str = ""
+    # Длительность этапов пайплайна: llm, поиск, индексация, векторный поиск.
+    timings: dict[str, dict[str, float | int]] = field(default_factory=dict)
+    # Инфраструктурный сбой (429, таймаут, сеть), а не ошибка модели.
+    infra_error: str | None = None
+    # Ожидаемая ошибка фикстуры: показываем в отчёте, но не считаем infra.
+    expected_error_detail: str = ""
     # Результат локального судьи; None — судья не запускался или упал.
     judge_score: int | None = None
     judge_reason: str = ""
@@ -128,8 +188,56 @@ def _texts(value: Any) -> tuple[str, ...]:
     return tuple(str(item) for item in value)
 
 
+def _fixtures_from_dict(
+    raw: Any,
+    fixture_mode: str,
+) -> tuple[FixtureVideo, ...]:
+    """Разбирает список локальных видео одного сценария."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("fixtures должен быть списком")
+    result: list[FixtureVideo] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("элемент fixtures должен быть объектом")
+        video_id = str(item.get("video_id", "")).strip()
+        if not SOURCE_ID_PATTERN.fullmatch(video_id):
+            raise ValueError(
+                "fixture video_id должен быть 11-символьным ID YouTube-вида"
+            )
+        if video_id in seen:
+            raise ValueError(f"повторяющийся fixture video_id: {video_id}")
+        seen.add(video_id)
+        mode = str(item.get("mode", "")).strip()
+        if mode and mode not in FIXTURE_VIDEO_MODES:
+            raise ValueError(
+                f"режим видео должен быть из {', '.join(FIXTURE_VIDEO_MODES)}"
+            )
+        effective_mode = mode or fixture_mode
+        transcript = str(item.get("transcript", "")).strip()
+        if effective_mode == "ok" and not transcript:
+            raise ValueError(f"для видео {video_id} в режиме ok нужен transcript")
+        result.append(
+            FixtureVideo(
+                video_id=video_id,
+                title=str(item.get("title", "")).strip(),
+                transcript=transcript,
+                mode=mode,
+                error=str(item.get("error", "")).strip(),
+            )
+        )
+    return tuple(result)
+
+
 def scenario_from_dict(record: dict[str, Any]) -> Scenario:
     """Создаёт и валидирует сценарий из записи JSONL."""
+    has_fixture_config = (
+        "fixtures" in record
+        or "fixture_mode" in record
+    )
+    fixture_mode = str(record.get("fixture_mode", "ok")).strip() or "ok"
     try:
         scenario = Scenario(
             id=str(record["id"]).strip(),
@@ -151,6 +259,10 @@ def scenario_from_dict(record: dict[str, Any]) -> Scenario:
             max_seconds=(
                 None if record.get("max_seconds") is None else float(record["max_seconds"])
             ),
+            fixtures=_fixtures_from_dict(record.get("fixtures"), fixture_mode),
+            fixture_mode=fixture_mode,
+            expected_error=bool(record.get("expected_error", False)),
+            offline_only=bool(record.get("offline_only", False)),
             judge_mode=str(record.get("judge_mode", "answer")).strip(),
             review_required=bool(record.get("review_required", False)),
             note=str(record.get("note", "")),
@@ -168,6 +280,26 @@ def scenario_from_dict(record: dict[str, Any]) -> Scenario:
         raise ValueError("min_sources не может быть отрицательным")
     if scenario.max_sources is not None and scenario.max_sources < scenario.min_sources:
         raise ValueError("max_sources меньше min_sources")
+    if scenario.fixture_mode not in FIXTURE_MODES:
+        raise ValueError(
+            f"fixture_mode должен быть из {', '.join(FIXTURE_MODES)}"
+        )
+    if has_fixture_config:
+        if scenario.fixture_mode == "empty" and scenario.fixtures:
+            raise ValueError("fixture_mode 'empty' не должен содержать fixtures")
+        if scenario.fixture_mode != "empty" and not scenario.fixtures:
+            raise ValueError(
+                f"для fixture_mode '{scenario.fixture_mode}' нужен список fixtures"
+            )
+    if scenario.expected_error:
+        has_failing_fixture = any(
+            (item.mode or scenario.fixture_mode) in {"error", "unavailable"}
+            for item in scenario.fixtures
+        )
+        if not has_failing_fixture:
+            raise ValueError(
+                "expected_error требует фикстуру в режиме error или unavailable"
+            )
     for pattern in scenario.forbidden_patterns:
         try:
             re.compile(pattern)
@@ -256,6 +388,40 @@ def cyrillic_ratio(text: str) -> float:
     return cyrillic / len(letters)
 
 
+def detect_infra_error(
+    messages: Sequence[BaseMessage],
+    error: str | None = None,
+) -> str | None:
+    """Ищет в результатах инструментов признаки инфраструктурного сбоя.
+
+    Возвращает короткое описание, чтобы его можно было сохранить в отчёте.
+    Логическая ошибка модели (не тот ответ, нет ключевого слова) сюда не
+    попадает: это отдельная метрика.
+    """
+    for message in messages:
+        name = getattr(message, "name", None)
+        if name not in {"search_videos", "index_video", "search_in_video"}:
+            continue
+        text = str(message.content).strip()
+        if not text:
+            continue
+        lowered = text.lower()
+        prefixes = {
+            "search_videos": SEARCH_INFRA_PREFIXES,
+            "index_video": INDEX_INFRA_PREFIXES,
+            "search_in_video": SEARCH_IN_VIDEO_INFRA_PREFIXES,
+        }[name]
+        failed = lowered.startswith(prefixes)
+        if failed:
+            return f"{name}: {' '.join(text.split())[:200]}"
+
+    if error:
+        lowered = error.lower()
+        if any(marker in lowered for marker in LLM_INFRA_MARKERS):
+            return " ".join(error.split())[:200]
+    return None
+
+
 def evaluate(
     scenario: Scenario,
     messages: Sequence[BaseMessage],
@@ -273,6 +439,15 @@ def evaluate(
     tools = tool_call_names(messages)
     indexed = tuple(sorted(indexed_video_ids(messages)))
     sources = parse_sources(answer)
+    detected_infra = detect_infra_error(messages, error)
+    expected_error_detail = ""
+    infra_error = detected_infra
+    if detected_infra and scenario.expected_error and error is None:
+        # Намеренная ошибка офлайн-фикстуры — часть проверки сценария,
+        # а не инфраструктурный сбой: остаётся в pass rate. Реальный сбой
+        # запуска (например, LLM недоступна) всё равно остаётся infra_error.
+        expected_error_detail = detected_infra
+        infra_error = None
     checks: list[CheckResult] = []
 
     def add(name: str, passed: bool, detail: str = "") -> None:
@@ -363,6 +538,8 @@ def evaluate(
         called_tools=tools,
         indexed_videos=indexed,
         sources=sources,
+        infra_error=infra_error,
+        expected_error_detail=expected_error_detail,
     )
 
 
@@ -375,6 +552,18 @@ def summarize(results: Sequence[ScenarioResult]) -> dict[str, Any]:
     scored = [result for result in results if result.status != "REVIEW"]
     review = [result for result in results if result.status == "REVIEW"]
     passed = [result for result in scored if result.status == "PASS"]
+
+    # Инфраструктурные провалы (429, сеть, таймаут) не должны выглядеть как
+    # ошибки модели. Считаем два pass rate: общий и без таких сценариев.
+    infra_failed = [
+        result
+        for result in scored
+        if result.status != "PASS" and result.infra_error
+    ]
+    infra_ids = {result.scenario.id for result in infra_failed}
+    scored_without_infra = [
+        result for result in scored if result.scenario.id not in infra_ids
+    ]
 
     judged = [result for result in scored if result.judge_passed is not None]
     judge_passed = [result for result in judged if result.judge_passed]
@@ -397,6 +586,10 @@ def summarize(results: Sequence[ScenarioResult]) -> dict[str, Any]:
             bucket["total"] += 1
             bucket["passed"] += check.passed
 
+    stages: dict[str, dict[str, float | int]] = {}
+    for result in results:
+        merge_timings(stages, result.timings)
+
     times = [result.elapsed for result in results]
     return {
         "scenarios": len(results),
@@ -405,6 +598,16 @@ def summarize(results: Sequence[ScenarioResult]) -> dict[str, Any]:
         "failed": len(scored) - len(passed),
         "review": len(review),
         "pass_rate": round(100 * len(passed) / len(scored), 1) if scored else 0.0,
+        "infra_failures": len(infra_failed),
+        "infra_scenarios": [result.scenario.id for result in infra_failed],
+        "model_failures": len(scored) - len(passed) - len(infra_failed),
+        "scored_no_infra": len(scored_without_infra),
+        "passed_no_infra": len(passed),
+        "pass_rate_no_infra": (
+            round(100 * len(passed) / len(scored_without_infra), 1)
+            if scored_without_infra
+            else 0.0
+        ),
         "judged": len(judged),
         "judge_passed": len(judge_passed),
         "judge_pass_rate": (
@@ -422,6 +625,7 @@ def summarize(results: Sequence[ScenarioResult]) -> dict[str, Any]:
             round(100 * len(combined) / len(judged), 1) if judged else 0.0
         ),
         "avg_seconds": round(sum(times) / len(times), 1) if times else 0.0,
+        "stages": stages,
         "by_type": by_type,
         "by_check": by_check,
     }
@@ -434,11 +638,56 @@ def _answer_preview(answer: str, limit: int = 300) -> str:
     return compact[: limit - 1] + "…"
 
 
+def _stages_text(timings: dict[str, dict[str, float | int]]) -> str:
+    """Короткая строка этапов для CSV: ``llm=1.20;rerank=0.30``."""
+    if not timings:
+        return ""
+    return "; ".join(
+        f"{name}={float(values.get('seconds', 0.0)):.2f}"
+        for name, values in sorted(timings.items())
+    )
+
+
+def _answer_markdown(result: ScenarioResult, model: str) -> str:
+    """Человекочитаемый файл ответа: его удобно отдать на ручной разбор."""
+    lines = [
+        f"# {result.scenario.id} ({result.scenario.type})",
+        "",
+        f"**Модель:** {model or '—'}",
+        f"**Статус:** {result.status}",
+        f"**Провалено:** {', '.join(result.failed_checks) or '—'}",
+        f"**Источники:** {', '.join(result.sources) or '—'}",
+        f"**Время:** {result.elapsed:.1f} с",
+    ]
+    if result.infra_error:
+        lines.append(f"**Инфраструктура:** {result.infra_error}")
+    if result.expected_error_detail:
+        lines.append(f"**Ожидаемая ошибка:** {result.expected_error_detail}")
+    lines.extend(
+        [
+            "",
+            "## Вопрос",
+            "",
+            "\n".join((*result.scenario.history, result.scenario.prompt)),
+            "",
+            "## Ответ",
+            "",
+            result.answer or "(пусто)",
+        ]
+    )
+    if result.fragments:
+        lines.extend(["", "## Фрагменты", "", result.fragments])
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def save_report(
     results: Sequence[ScenarioResult],
     outdir: Path | str = DEFAULT_RESULTS_DIR,
+    *,
+    model: str = "",
+    mode: str = "",
 ) -> dict[str, Path]:
-    """Сохраняет полный JSON, сводку JSON и CSV для Excel."""
+    """Сохраняет JSON, сводку, CSV, ответы и кейсы для офлайн-судьи."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     summary = summarize(results)
@@ -448,6 +697,7 @@ def save_report(
         json.dumps(
             {
                 "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "mode": mode,
                 "summary": summary,
                 "results": [
                     {
@@ -469,6 +719,11 @@ def save_report(
                         "indexed_videos": list(result.indexed_videos),
                         "sources": list(result.sources),
                         "error": result.error,
+                        "infra_error": result.infra_error,
+                        "expected_error": result.scenario.expected_error,
+                        "expected_error_detail": result.expected_error_detail,
+                        "fragments": result.fragments,
+                        "timings": result.timings,
                         "trajectory": list(result.trajectory),
                         "checks": [
                             {
@@ -512,6 +767,10 @@ def save_report(
                 "sources",
                 "answer_preview",
                 "error",
+                "infra_error",
+                "expected_error",
+                "expected_error_detail",
+                "stages",
                 "judge_reason",
                 "judge_error",
             ]
@@ -537,15 +796,50 @@ def save_report(
                     ";".join(result.sources),
                     _answer_preview(result.answer),
                     result.error or "",
+                    result.infra_error or "",
+                    int(result.scenario.expected_error),
+                    result.expected_error_detail,
+                    _stages_text(result.timings),
                     result.judge_reason,
                     result.judge_error or "",
                 ]
+            )
+
+    answers_dir = outdir / "answers"
+    answers_dir.mkdir(parents=True, exist_ok=True)
+    judge_cases_path = outdir / "judge_cases.jsonl"
+    with judge_cases_path.open("w", encoding="utf-8") as handle:
+        for result in results:
+            question = "\n".join((*result.scenario.history, result.scenario.prompt))
+            case = {
+                "id": result.scenario.id,
+                "type": result.scenario.type,
+                "model": model,
+                "question": question,
+                "judge_mode": result.scenario.judge_mode,
+                "review_required": result.scenario.review_required,
+                "rule_status": result.status,
+                "failed_checks": result.failed_checks,
+                "infra_error": result.infra_error,
+                "expected_error": result.scenario.expected_error,
+                "expected_error_detail": result.expected_error_detail,
+                "answer": result.answer,
+                "fragments": result.fragments,
+                "sources": list(result.sources),
+                "elapsed_sec": round(result.elapsed, 2),
+            }
+            handle.write(json.dumps(case, ensure_ascii=False) + "\n")
+            (answers_dir / f"{result.scenario.id}.md").write_text(
+                _answer_markdown(result, model),
+                encoding="utf-8",
             )
 
     return {
         "json": details_path,
         "summary": summary_path,
         "csv": csv_path,
+        "answers": answers_dir,
+        "judge_cases": judge_cases_path,
     }
 
 
@@ -553,9 +847,13 @@ __all__ = [
     "DEFAULT_RESULTS_DIR",
     "DEFAULT_SCENARIOS_PATH",
     "CheckResult",
+    "FIXTURE_MODES",
+    "FIXTURE_VIDEO_MODES",
+    "FixtureVideo",
     "Scenario",
     "ScenarioResult",
     "cyrillic_ratio",
+    "detect_infra_error",
     "evaluate",
     "load_scenarios",
     "message_trajectory",

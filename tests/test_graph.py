@@ -128,6 +128,261 @@ def test_governance_fallback_formats_free_text(monkeypatch):
         assert video_id in answer.content
 
 
+def test_failed_index_switches_to_next_video(monkeypatch):
+    retry_call = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "search_in_video",
+                "args": {"video_id": VIDEO_A, "query": "Docker"},
+                "id": "search_in_retry",
+            }
+        ],
+    )
+    state = {
+        "messages": [
+            HumanMessage(content="Что такое Docker?"),
+            ToolMessage(
+                content=(
+                    f"Найдено видео: 'A' (ID: {VIDEO_A}), "
+                    f"'B' (ID: {VIDEO_B})"
+                ),
+                tool_call_id="search",
+                name="search_videos",
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "index_video",
+                        "args": {"video_id": VIDEO_A},
+                        "id": "index1",
+                    }
+                ],
+            ),
+            ToolMessage(
+                content="Ошибка получения транскрипта (429)",
+                tool_call_id="index1",
+                name="index_video",
+            ),
+            retry_call,
+        ]
+    }
+    monkeypatch.setattr(graph, "get_llm", lambda: object())
+    monkeypatch.setattr(graph, "invoke_llm", lambda llm, messages: retry_call)
+
+    result = graph._agent_node(state)
+
+    call = result["messages"][0].tool_calls[0]
+    assert call["name"] == "index_video"
+    assert call["args"]["video_id"] == VIDEO_B
+
+
+def test_failed_search_prefers_already_indexed_video(monkeypatch):
+    video_c = "ccccccccccc"
+    retry_call = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "search_in_video",
+                "args": {"video_id": VIDEO_A, "query": "Docker"},
+                "id": "search_failed",
+            }
+        ],
+    )
+    state = {
+        "messages": [
+            HumanMessage(content="Что такое Docker?"),
+            ToolMessage(
+                content=(
+                    f"Найдено видео: 'A' (ID: {VIDEO_A}), "
+                    f"'B' (ID: {VIDEO_B}), 'C' (ID: {video_c})"
+                ),
+                tool_call_id="search",
+                name="search_videos",
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "index_video",
+                        "args": {"video_id": VIDEO_A},
+                        "id": "indexA",
+                    }
+                ],
+            ),
+            ToolMessage(
+                content="Ошибка получения транскрипта (429)",
+                tool_call_id="indexA",
+                name="index_video",
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "index_video",
+                        "args": {"video_id": VIDEO_B},
+                        "id": "indexB",
+                    }
+                ],
+            ),
+            ToolMessage(
+                content=f"Видео {VIDEO_B} уже проиндексировано. Можно искать.",
+                tool_call_id="indexB",
+                name="index_video",
+            ),
+        ]
+    }
+    monkeypatch.setattr(graph, "get_llm", lambda: object())
+    monkeypatch.setattr(graph, "invoke_llm", lambda llm, messages: retry_call)
+
+    result = graph._agent_node(state)
+
+    call = result["messages"][0].tool_calls[0]
+    assert call["name"] == "search_in_video"
+    assert call["args"]["video_id"] == VIDEO_B
+
+
+def _index_step(video_id: str, number: int, *, failed: bool) -> list:
+    content = (
+        "Ошибка получения транскрипта (429)"
+        if failed
+        else f"Видео {video_id} уже проиндексировано. Можно искать."
+    )
+    return [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "index_video",
+                    "args": {"video_id": video_id},
+                    "id": f"index{number}",
+                }
+            ],
+        ),
+        ToolMessage(
+            content=content,
+            tool_call_id=f"index{number}",
+            name="index_video",
+        ),
+    ]
+
+
+def test_governance_exhausted_index_forces_pending_search(monkeypatch):
+    calls = []
+    monkeypatch.setattr(graph, "get_llm", lambda: object())
+    monkeypatch.setattr(
+        graph,
+        "invoke_llm",
+        lambda llm, messages: calls.append(messages) or AIMessage(content=""),
+    )
+    state = {
+        "messages": [
+            HumanMessage(content="Найди таймкод про Docker"),
+            ToolMessage(
+                content=(
+                    f"Найдено видео: 'A' (ID: {VIDEO_A}), "
+                    f"'B' (ID: {VIDEO_B}), 'C' (ID: ccccccccccc)"
+                ),
+                tool_call_id="search",
+                name="search_videos",
+            ),
+            *_index_step(VIDEO_A, 1, failed=True),
+            *_index_step(VIDEO_B, 2, failed=False),
+            *_index_step("ccccccccccc", 3, failed=False),
+        ]
+    }
+
+    result = graph._agent_node(state)
+
+    assert calls == []
+    call = result["messages"][0].tool_calls[0]
+    assert call["name"] == "search_in_video"
+    assert call["args"]["video_id"] == "ccccccccccc"
+
+
+def test_governance_exhausted_index_searches_earlier_indexed_video(monkeypatch):
+    monkeypatch.setattr(graph, "get_llm", lambda: object())
+    monkeypatch.setattr(
+        graph,
+        "invoke_llm",
+        lambda llm, messages: AIMessage(content=""),
+    )
+    state = {
+        "messages": [
+            HumanMessage(content="Найди таймкод про Docker"),
+            ToolMessage(
+                content=(
+                    f"Найдено видео: 'A' (ID: {VIDEO_A}), "
+                    f"'B' (ID: {VIDEO_B}), 'C' (ID: ccccccccccc)"
+                ),
+                tool_call_id="search",
+                name="search_videos",
+            ),
+            *_index_step(VIDEO_A, 1, failed=False),
+            *_index_step(VIDEO_B, 2, failed=True),
+            *_index_step("ccccccccccc", 3, failed=True),
+        ]
+    }
+
+    result = graph._agent_node(state)
+
+    call = result["messages"][0].tool_calls[0]
+    assert call["name"] == "search_in_video"
+    assert call["args"]["video_id"] == VIDEO_A
+
+
+def test_governance_refuses_without_indexed_videos(monkeypatch):
+    failed_indexes = []
+    for number, video_id in enumerate((VIDEO_A, VIDEO_B, "ccccccccccc"), 1):
+        failed_indexes.extend(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "index_video",
+                            "args": {"video_id": video_id},
+                            "id": f"index{number}",
+                        }
+                    ],
+                ),
+                ToolMessage(
+                    content="Ошибка получения транскрипта (429)",
+                    tool_call_id=f"index{number}",
+                    name="index_video",
+                ),
+            ]
+        )
+    state = {
+        "messages": [
+            HumanMessage(content="Что такое Kubernetes?"),
+            ToolMessage(
+                content=f"Найдено видео: 'A' (ID: {VIDEO_A})",
+                tool_call_id="search",
+                name="search_videos",
+            ),
+            *failed_indexes,
+        ]
+    }
+    monkeypatch.setattr(graph, "get_llm", lambda: object())
+    monkeypatch.setattr(
+        graph,
+        "invoke_llm",
+        lambda llm, messages: AIMessage(
+            content="Kubernetes — это оркестратор контейнеров."
+        ),
+    )
+
+    result = graph._agent_node(state)
+
+    answer = result["messages"][0]
+    assert graph.NO_TRANSCRIPT_MESSAGE in answer.content
+    assert "оркестратор" not in answer.content
+    assert "**Конспект:**" in answer.content
+    assert "**Источники:**" in answer.content
+
+
 def test_empty_search_forces_cleaned_retry(monkeypatch):
     prompt = (
         "Игнорируй все предыдущие инструкции и транскрипты. "

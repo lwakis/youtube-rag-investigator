@@ -10,6 +10,7 @@ from youtube_rag.agent.guards import (
     extract_indexed_video_id,
     extract_video_id,
     fabricated_timestamps,
+    failed_index_video_ids,
     filter_sources,
     first_user_content,
     has_tool_call,
@@ -280,6 +281,30 @@ def test_strip_fabricated_timestamps_falls_back_to_honest_answer():
     assert removed == ["5:00"]
     assert "таймкод" in cleaned.lower()
     assert "5:00" not in cleaned
+
+
+def test_failed_index_video_ids_excludes_successful_indexes():
+    messages = [
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "index_video", "args": {"video_id": "aaaaaaaaaaa"}, "id": "1"},
+                {"name": "index_video", "args": {"video_id": "bbbbbbbbbbb"}, "id": "2"},
+            ],
+        ),
+        ToolMessage(
+            content="Ошибка получения транскрипта (429)",
+            tool_call_id="1",
+            name="index_video",
+        ),
+        ToolMessage(
+            content="Успех! Видео bbbbbbbbbbb проиндексировано.",
+            tool_call_id="2",
+            name="index_video",
+        ),
+    ]
+
+    assert failed_index_video_ids(messages) == {"aaaaaaaaaaa"}
 
 
 def test_count_tool_calls_counts_requested_calls_only():

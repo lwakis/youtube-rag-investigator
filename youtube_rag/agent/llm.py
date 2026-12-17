@@ -14,6 +14,7 @@ from youtube_rag.config import (
     LLM_TEMPERATURE,
     LLM_TIMEOUT,
 )
+from youtube_rag.timing import stage
 
 
 class LLMUnavailableError(RuntimeError):
@@ -47,7 +48,8 @@ def invoke_llm(llm: Any, messages: list[BaseMessage]) -> BaseMessage:
     иначе баг в коде выглядел бы как «сервер недоступен», и его было бы не найти.
     """
     try:
-        return llm.invoke(messages)
+        with stage("llm"):
+            return llm.invoke(messages)
     # APITimeoutError — наследник APIConnectionError, поэтому идёт первым.
     except openai.APITimeoutError as error:
         raise LLMUnavailableError(

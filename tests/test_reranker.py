@@ -1,4 +1,6 @@
-"""Тесты реранкера: logits переводятся в вероятности и не режут всё подряд."""
+"""Тесты реранкера: вероятности, порог и выбор dtype."""
+
+import torch
 
 from youtube_rag.rag import reranker
 
@@ -43,3 +45,19 @@ def test_empty_chunks_do_not_load_model(monkeypatch):
 
     monkeypatch.setattr(reranker, "get_reranker", fail)
     assert reranker.rerank_chunks("вопрос", []) == []
+
+
+def test_cpu_uses_float32():
+    """На CPU bf16 эмулируется и работает в разы медленнее float32."""
+    kwargs = reranker._load_kwargs("cpu")
+
+    assert kwargs["model_kwargs"]["torch_dtype"] is torch.float32
+
+
+def test_cpu_with_index_uses_float32():
+    assert reranker._load_kwargs("cpu:0")["model_kwargs"]["torch_dtype"] is torch.float32
+
+
+def test_gpu_keeps_model_dtype():
+    assert reranker._load_kwargs("cuda") == {}
+    assert reranker._load_kwargs("cuda:0") == {}
