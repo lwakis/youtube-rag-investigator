@@ -35,6 +35,7 @@ from langchain_core.messages import BaseMessage, HumanMessage  # noqa: E402
 
 from youtube_rag.agent.llm import make_llm  # noqa: E402
 from youtube_rag.agent.telemetry import collect_guard_events  # noqa: E402
+from youtube_rag.agent.usage import collect_usage  # noqa: E402
 from youtube_rag.config import CHROMA_DIR, JUDGE_MODEL, LLM_MODEL  # noqa: E402
 from youtube_rag.evaluation import (  # noqa: E402
     DEFAULT_RESULTS_DIR,
@@ -204,7 +205,7 @@ def run_scenario(
     state = None
     error: str | None = None
     try:
-        with collect_guard_events() as guard_events:
+        with collect_guard_events() as guard_events, collect_usage() as usage:
             try:
                 if offline:
                     fixture_active = activate_fixture(scenario)
@@ -228,6 +229,7 @@ def run_scenario(
             guard_events=guard_events,
         )
         result.timings = timing_snapshot()
+        result.usage = usage.as_dict()
         result.fragments = collect_fragments(messages)
         return result, list(messages), clean_log(log.getvalue())
     finally:
@@ -460,6 +462,19 @@ def main() -> int:
     if summary["review"]:
         print(f"👀 На ручной разбор: {summary['review']}")
     print(f"⏱ Среднее время: {summary['avg_seconds']} с")
+    print(
+        f"🔁 LLM-вызовов: {summary['llm_calls']} "
+        f"({summary['llm_calls_per_scenario']} на сценарий), "
+        f"инструментов: {summary['tool_calls']} "
+        f"({summary['tool_calls_per_scenario']} на сценарий)"
+    )
+    if summary["total_tokens"]:
+        print(
+            f"🪙 Токены: {summary['total_tokens']} "
+            f"({summary['tokens_per_scenario']} на сценарий), "
+            f"вход {summary['prompt_tokens']}, выход {summary['completion_tokens']}, "
+            f"кэш {summary['cache_hit_rate']}%"
+        )
 
     print("По типам:")
     for type_name, stats in sorted(summary["by_type"].items()):

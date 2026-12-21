@@ -666,6 +666,7 @@ def read_report(run: ModelRun) -> None:
                 if event.get("kind")
             )
         )
+        usage = item.get("usage") if isinstance(item.get("usage"), dict) else {}
         scenarios.append(
             {
                 "id": item.get("id", ""),
@@ -680,6 +681,8 @@ def read_report(run: ModelRun) -> None:
                 "failed_checks": failed,
                 "guard_events": len(guard_events),
                 "guard_kinds": ", ".join(guard_kinds),
+                "llm_calls": usage.get("calls", 0),
+                "total_tokens": usage.get("total_tokens", 0),
             }
         )
     run.scenarios = scenarios
@@ -733,6 +736,14 @@ def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
                 "guard_rate": summary.get("guard_rate"),
                 "guard_forced_events": summary.get("guard_forced_events"),
                 "pydantic_retries": summary.get("pydantic_retries"),
+                "llm_calls": summary.get("llm_calls"),
+                "llm_calls_per_scenario": summary.get("llm_calls_per_scenario"),
+                "tool_calls_per_scenario": summary.get("tool_calls_per_scenario"),
+                "prompt_tokens": summary.get("prompt_tokens"),
+                "completion_tokens": summary.get("completion_tokens"),
+                "total_tokens": summary.get("total_tokens"),
+                "tokens_per_scenario": summary.get("tokens_per_scenario"),
+                "cache_hit_rate": summary.get("cache_hit_rate"),
                 "pre_guard_tool_accuracy": summary.get("pre_guard_tool_accuracy"),
                 "pre_guard_tool_passed": summary.get("pre_guard_tool_passed"),
                 "pre_guard_tool_scored": summary.get("pre_guard_tool_scored"),
@@ -794,6 +805,8 @@ def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
                     "failed_checks": "; ".join(item["failed_checks"]),
                     "guard_events": item.get("guard_events", 0),
                     "guard_kinds": item.get("guard_kinds", ""),
+                    "llm_calls": item.get("llm_calls", 0),
+                    "total_tokens": item.get("total_tokens", 0),
                 }
             )
 
@@ -836,6 +849,8 @@ def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
                 "failed_checks",
                 "guard_events",
                 "guard_kinds",
+                "llm_calls",
+                "total_tokens",
             ],
         )
         writer.writeheader()
@@ -882,6 +897,13 @@ def print_summary(runs: Sequence[ModelRun], paths: dict[str, Path]) -> None:
                 f"({summary.get('guard_rate', 0)}%), "
                 f"required_tools без guard: "
                 f"{summary.get('pre_guard_tool_accuracy', 0)}%"
+            )
+        if summary.get("llm_calls"):
+            print(
+                f"   стоимость: {summary.get('llm_calls_per_scenario', 0)} "
+                f"LLM-вызовов и {summary.get('tool_calls_per_scenario', 0)} "
+                f"инструментов на сценарий, "
+                f"{summary.get('tokens_per_scenario', 0):g} токенов на сценарий"
             )
 
     by_id: dict[str, dict[str, str]] = {}

@@ -430,6 +430,73 @@ def test_summary_merges_stage_timings():
     assert summary["stages"]["rerank"] == {"seconds": 0.5, "calls": 1}
 
 
+def test_summary_reports_cost_and_agentic_multiplier():
+    first = evaluate(make_scenario(), make_messages(VALID_ANSWER), elapsed=5)
+    first.usage = {
+        "calls": 3,
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "total_tokens": 120,
+        "cached_tokens": 40,
+    }
+    second = evaluate(
+        make_scenario(id="scen_second"),
+        make_messages(VALID_ANSWER),
+        elapsed=5,
+    )
+    second.usage = {
+        "calls": 2,
+        "prompt_tokens": 50,
+        "completion_tokens": 10,
+        "total_tokens": 60,
+        "cached_tokens": 0,
+    }
+
+    summary = summarize([first, second])
+
+    assert summary["llm_calls"] == 5
+    assert summary["llm_calls_per_scenario"] == 2.5
+    assert summary["tool_calls"] == 6
+    assert summary["tool_calls_per_scenario"] == 3.0
+    assert summary["prompt_tokens"] == 150
+    assert summary["completion_tokens"] == 30
+    assert summary["total_tokens"] == 180
+    assert summary["tokens_per_scenario"] == 90.0
+    assert summary["cache_hit_rate"] == 26.7
+
+
+def test_summary_falls_back_to_stage_llm_calls_without_usage():
+    result = evaluate(make_scenario(), make_messages(VALID_ANSWER), elapsed=5)
+    result.timings = {"llm": {"seconds": 1.0, "calls": 4}}
+
+    summary = summarize([result])
+
+    assert summary["llm_calls"] == 4
+    assert summary["llm_calls_per_scenario"] == 4.0
+    assert summary["total_tokens"] == 0
+
+
+def test_save_report_writes_usage(tmp_path):
+    result = evaluate(make_scenario(), make_messages(VALID_ANSWER), elapsed=5)
+    result.usage = {
+        "calls": 3,
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "total_tokens": 120,
+        "cached_tokens": 40,
+    }
+
+    paths = save_report([result], tmp_path)
+
+    report = json.loads(paths["json"].read_text(encoding="utf-8"))
+    assert report["results"][0]["usage"]["calls"] == 3
+    report_summary = json.loads(paths["summary"].read_text(encoding="utf-8"))
+    assert report_summary["llm_calls_per_scenario"] == 3.0
+    csv_text = paths["csv"].read_text(encoding="utf-8-sig")
+    assert "llm_calls,total_tokens" in csv_text
+    assert "3,120" in csv_text
+
+
 def test_save_report_writes_answers_and_judge_cases(tmp_path):
     result = evaluate(make_scenario(), make_messages(VALID_ANSWER), elapsed=5)
     result.fragments = "фрагмент из видео"

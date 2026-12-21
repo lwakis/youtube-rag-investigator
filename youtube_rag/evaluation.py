@@ -24,6 +24,7 @@ from langchain_core.messages import BaseMessage
 from youtube_rag.agent.answer_format import SOURCES_MARKER, SUMMARY_MARKER
 from youtube_rag.agent.governance import DEFAULT_POLICY
 from youtube_rag.agent.guards import indexed_video_ids
+from youtube_rag.agent.usage import empty_usage, merge_usage
 from youtube_rag.config import PROJECT_ROOT
 from youtube_rag.rag.tool_results import (
     result_video_ids,
@@ -154,6 +155,8 @@ class ScenarioResult:
     judge_model: str = ""
     # Структурированные вмешательства guard'ов за прогон сценария.
     guard_events: tuple[dict[str, Any], ...] = ()
+    # Стоимость сценария: вызовы LLM, токены входа/выхода и попадания в кэш.
+    usage: dict[str, int] = field(default_factory=dict)
 
     @property
     def failed_checks(self) -> list[str]:
@@ -915,6 +918,14 @@ def summarize(results: Sequence[ScenarioResult]) -> dict[str, Any]:
     for result in results:
         merge_timings(stages, result.timings)
 
+    # Стоимость: сколько LLM-вызовов и токенов уходит на сценарий. Для старых
+    # отчётов без usage остаётся fallback на число вызовов из таймингов.
+    usage = empty_usage()
+    for result in results:
+        merge_usage(usage, result.usage)
+    llm_calls = usage["calls"] or int((stages.get("llm") or {}).get("calls", 0))
+    tool_calls = sum(len(result.called_tools) for result in results)
+
     # Guard-телеметрия: сколько раз рантайм вмешивался в поведение модели.
     # Эти метрики считаются по scored-сценариям и не смешиваются с pass rate.
     guard_scenarios = [result for result in scored if result.guard_events]
@@ -1005,6 +1016,31 @@ def summarize(results: Sequence[ScenarioResult]) -> dict[str, Any]:
             round(100 * len(combined) / len(judged), 1) if judged else 0.0
         ),
         "avg_seconds": round(sum(times) / len(times), 1) if times else 0.0,
+        "llm_calls": llm_calls,
+        "llm_calls_per_scenario": (
+            round(llm_calls / len(results), 2) if results else 0.0
+        ),
+        "tool_calls": tool_calls,
+        "tool_calls_per_scenario": (
+            round(tool_calls / len(results), 2) if results else 0.0
+        ),
+        "prompt_tokens": usage["prompt_tokens"],
+        "completion_tokens": usage["completion_tokens"],
+        "total_tokens": usage["total_tokens"],
+        "cached_tokens": usage["cached_tokens"],
+        "tokens_per_scenario": (
+            round(usage["total_tokens"] / len(results), 1) if results else 0.0
+        ),
+        "cache_hit_rate": (
+            round(100 * usage["cached_tokens"] / usage["prompt_tokens"], 1)
+            if usage["prompt_tokens"]
+            else 0.0
+        ),
+        "pydantic_retry_rate": (
+            round(100 * guard_by_kind.get("json_validation_failed", 0) / len(scored), 1)
+            if scored
+            else 0.0
+        ),
         "stages": stages,
         "by_type": by_type,
         "by_check": by_check,
@@ -1114,6 +1150,7 @@ def save_report(
                         "expected_error_detail": result.expected_error_detail,
                         "fragments": result.fragments,
                         "timings": result.timings,
+                        "usage": result.usage,
                         "guard_events": list(result.guard_events),
                         "trajectory": list(result.trajectory),
                         "checks": [
@@ -1162,6 +1199,8 @@ def save_report(
                 "expected_error",
                 "expected_error_detail",
                 "guard_events",
+                "llm_calls",
+                "total_tokens",
                 "stages",
                 "judge_reason",
                 "judge_error",
@@ -1192,6 +1231,8 @@ def save_report(
                     int(result.scenario.expected_error),
                     result.expected_error_detail,
                     len(result.guard_events),
+                    result.usage.get("calls", 0),
+                    result.usage.get("total_tokens", 0),
                     _stages_text(result.timings),
                     result.judge_reason,
                     result.judge_error or "",

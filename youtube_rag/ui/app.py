@@ -13,6 +13,7 @@ from youtube_rag.agent.dialogs import (
     load_dialog_messages,
 )
 from youtube_rag.agent.graph import get_app, get_checkpointer
+from youtube_rag.agent.usage import collect_usage
 from youtube_rag.memory.profile import forget, list_memories, remember
 
 
@@ -147,30 +148,46 @@ def main():
 
         with st.chat_message("assistant"):
             final_answer = None
+            request_usage = None
+            tool_calls_count = 0
 
             # st.status показывает шаги агента в реальном времени.
             with st.status("Агент работает...", expanded=True) as status:
                 st.write("🔍 Анализирую запрос...")
+                started = time.perf_counter()
 
                 try:
-                    for event in graph.stream(
-                        {"messages": [HumanMessage(content=prompt)]},
-                        config,
-                        stream_mode="updates",
-                    ):
-                        for node_name, state_update in event.items():
-                            if node_name == "agent":
-                                last_message = state_update["messages"][-1]
-                                calls = getattr(last_message, "tool_calls", None)
-                                if calls:
-                                    tool_name = calls[0]["name"]
-                                    args = calls[0]["args"]
-                                    st.write(f"🔧 Вызываю `{tool_name}` с аргументами `{args}`")
-                            elif node_name == "tools":
-                                # Показываем начало ответа инструмента, чтобы не раздувать UI.
-                                message = state_update["messages"][0]
-                                content_preview = str(message.content)[:150].replace("\n", " ")
-                                st.write(f"📥 Получено: *{content_preview}...*")
+                    with collect_usage() as usage:
+                        for event in graph.stream(
+                            {"messages": [HumanMessage(content=prompt)]},
+                            config,
+                            stream_mode="updates",
+                        ):
+                            for node_name, state_update in event.items():
+                                if node_name == "agent":
+                                    last_message = state_update["messages"][-1]
+                                    calls = getattr(last_message, "tool_calls", None)
+                                    if calls:
+                                        tool_calls_count += len(calls)
+                                        tool_name = calls[0]["name"]
+                                        args = calls[0]["args"]
+                                        st.write(
+                                            f"🔧 Вызываю `{tool_name}` "
+                                            f"с аргументами `{args}`"
+                                        )
+                                elif node_name == "tools":
+                                    # Показываем начало ответа инструмента, чтобы не раздувать UI.
+                                    message = state_update["messages"][0]
+                                    content_preview = str(message.content)[:150].replace(
+                                        "\n", " "
+                                    )
+                                    st.write(f"📥 Получено: *{content_preview}...*")
+
+                    request_usage = usage.as_dict()
+                    request_usage["tool_calls"] = tool_calls_count
+                    request_usage["seconds"] = round(
+                        time.perf_counter() - started, 1
+                    )
 
                     # Финальное сообщение уже обработано графом (включая JSON-валидацию).
                     final_state = graph.get_state(config)
@@ -202,6 +219,16 @@ def main():
 
                 # write_stream собирает куски генератора в один markdown-блок.
                 st.write_stream(stream_text(final_answer))
+
+            if request_usage is not None:
+                parts = [f"{request_usage['calls']} вызовов LLM"]
+                if request_usage["tool_calls"]:
+                    parts.append(f"{request_usage['tool_calls']} инструментов")
+                if request_usage["total_tokens"]:
+                    total = f"{request_usage['total_tokens']:,}".replace(",", " ")
+                    parts.append(f"{total} токенов")
+                parts.append(f"{request_usage['seconds']:.1f} с")
+                st.caption(" · ".join(parts))
 
 
 if __name__ == "__main__":
