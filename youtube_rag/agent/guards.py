@@ -284,8 +284,21 @@ def make_tool_call_message(
     )
 
 
+def current_turn_messages(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
+    """Возвращает сообщения текущего хода пользователя.
+
+    Ход начинается с последнего ``HumanMessage``: guards и governance должны
+    проверять только его, иначе старые вызовы инструментов из предыдущих
+    вопросов того же диалога выглядят как уже выполненные.
+    """
+    for index in range(len(messages) - 1, -1, -1):
+        if getattr(messages[index], "type", None) == "human":
+            return list(messages[index:])
+    return list(messages)
+
+
 def first_user_content(messages: Sequence[BaseMessage]) -> str:
-    """Возвращает текст первого пользовательского сообщения."""
+    """Возвращает текст первого пользовательского сообщения в переданном срезе."""
     for message in messages:
         if getattr(message, "type", None) == "human":
             return str(message.content)

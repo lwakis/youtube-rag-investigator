@@ -83,6 +83,10 @@ VECTOR_SEARCH_K = int(os.getenv("VECTOR_SEARCH_K", "6"))
 # --- Рантайм агента ---
 CHECKPOINT_DB = str(_path(os.getenv("CHECKPOINT_DB", "agent_memory.db")))
 
+# --- Долгосрочная память (один локальный пользователь) ---
+USER_ID = os.getenv("USER_ID", "local")
+MEMORY_DB = str(_path(os.getenv("MEMORY_DB", "user_memory.db")))
+
 # --- Обучение (Unsloth / DPO) ---
 TRAIN_BASE_MODEL = os.getenv("TRAIN_BASE_MODEL", "unsloth/Qwen3-4B-bnb-4bit")
 PROMPTS_FILE = _path(os.getenv("PROMPTS_FILE", "data/prompts.jsonl"))

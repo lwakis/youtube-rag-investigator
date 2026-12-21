@@ -5,6 +5,7 @@ from pathlib import Path
 from youtube_rag.config import (
     CHECKPOINT_DB,
     CHROMA_DIR,
+    MEMORY_DB,
     PROJECT_ROOT,
     PROMPTS_FILE,
 )
@@ -19,7 +20,7 @@ def test_prompts_file_exists():
 
 
 def test_runtime_paths_are_absolute_and_inside_project():
-    for value in (CHROMA_DIR, CHECKPOINT_DB):
+    for value in (CHROMA_DIR, CHECKPOINT_DB, MEMORY_DB):
         path = Path(value)
         assert path.is_absolute()
         assert PROJECT_ROOT == path.parent or PROJECT_ROOT in path.parents

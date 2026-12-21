@@ -32,6 +32,7 @@ from youtube_rag.agent.governance import DEFAULT_POLICY, check_budget
 from youtube_rag.agent.guards import (
     clean_search_query,
     count_tool_calls,
+    current_turn_messages,
     extract_indexed_video_id,
     failed_index_video_ids,
     filter_sources,
@@ -61,6 +62,7 @@ from youtube_rag.agent.prompts import (
 from youtube_rag.agent.schemas import FinalAnswer
 from youtube_rag.agent.telemetry import record_guard_event
 from youtube_rag.config import CHECKPOINT_DB
+from youtube_rag.memory.profile import build_memory_prompt
 from youtube_rag.rag.tools import TOOLS
 
 
@@ -85,7 +87,10 @@ def get_llm():
 def get_checkpointer() -> SqliteSaver:
     """Открывает SQLite-чекпоинтер один раз на процесс."""
     connection = sqlite3.connect(CHECKPOINT_DB, check_same_thread=False)
-    return SqliteSaver(connection)
+    saver = SqliteSaver(connection)
+    # Таблицы checkpoints/writes нужны и сайдбару истории до первого запуска графа.
+    saver.setup()
+    return saver
 
 
 def agent_node(state: AgentState):
@@ -108,33 +113,31 @@ def agent_node(state: AgentState):
 def _trim_history(
     history: list[BaseMessage], limit: int = MAX_HISTORY
 ) -> list[BaseMessage]:
-    """Оставляет последние сообщения, сохраняя исходный вопрос пользователя.
+    """Оставляет последние сообщения, сохраняя текущий вопрос пользователя.
 
     Некоторые chat-шаблоны (например, Qwen3.5 с tool-calling) требуют, чтобы
-    в запросе был хотя бы один ``user``. Простое обрезание хвоста может выкинуть
-    исходный ``HumanMessage`` и оставить ``ToolMessage`` без вызова инструмента.
+    в запросе был хотя бы один ``user``. При обрезке сохраняем последний
+    ``HumanMessage`` и не начинаем историю с ``ToolMessage`` без вызова.
     """
-    if len(history) <= limit:
-        return history
     if limit <= 0:
         return []
+    if len(history) <= limit:
+        return list(history)
 
-    first_user = next(
-        (message for message in history if isinstance(message, HumanMessage)),
+    last_user = next(
+        (message for message in reversed(history) if isinstance(message, HumanMessage)),
         None,
     )
-    tail = history[-(limit - 1) :] if first_user and limit > 1 else []
-    if first_user is None:
-        tail = history[-limit:]
+    tail = list(history[-(limit - 1) :]) if last_user and limit > 1 else []
+    if last_user is None:
+        tail = list(history[-limit:])
 
     # Начало хвоста не должно быть ответом инструмента без его вызова.
     while tail and isinstance(tail[0], ToolMessage):
         tail = tail[1:]
 
-    if first_user is not None and not any(
-        message is first_user for message in tail
-    ):
-        tail = [first_user, *tail]
+    if last_user is not None and not any(message is last_user for message in tail):
+        tail = [last_user, *tail]
     return tail
 
 
@@ -154,14 +157,26 @@ def _fallback_summary(text: str) -> str:
     return "Не удалось получить структурированный ответ по найденным фрагментам."
 
 
+def _system_prompt() -> str:
+    """Системный промпт с сохранёнными предпочтениями пользователя."""
+    memory = build_memory_prompt()
+    return f"{SYSTEM_PROMPT}\n\n{memory}" if memory else SYSTEM_PROMPT
+
+
 def _agent_node(state: AgentState):
     """Один шаг «решение LLM → вызов инструмента или финальный ответ»."""
     llm = get_llm()
 
+    # Guards и бюджет считаются только по текущему ходу пользователя: старые
+    # вызовы инструментов из предыдущих вопросов не должны выглядеть
+    # выполненными для нового вопроса.
+    full_messages = list(state["messages"])
+    turn_messages = current_turn_messages(full_messages)
+
     # Системный промпт добавляется заново на каждом шаге, поэтому старые
     # системные сообщения из истории отфильтровываются.
-    system_message = SystemMessage(content=SYSTEM_PROMPT)
-    history = [message for message in state["messages"] if not isinstance(message, SystemMessage)]
+    system_message = SystemMessage(content=_system_prompt())
+    history = [message for message in full_messages if not isinstance(message, SystemMessage)]
 
     # Ограничиваем историю, чтобы не переполнять контекст.
     if len(history) > MAX_HISTORY:
@@ -171,12 +186,12 @@ def _agent_node(state: AgentState):
     messages = [system_message] + history
 
     # --- ПРОВЕРКА БЮДЖЕТА (Governance) ---
-    can_call, reason = check_budget(state["messages"], DEFAULT_POLICY)
+    can_call, reason = check_budget(turn_messages, DEFAULT_POLICY)
 
     if not can_call:
         print(f"   [GOVERNANCE] 🛑 Блокировка: {reason}")
         record_guard_event("budget_exhausted", detail=reason)
-        indexed = sorted(indexed_video_ids(state["messages"]))
+        indexed = sorted(indexed_video_ids(turn_messages))
         # Без успешно проиндексированного видео отвечать нельзя: модель
         # начнёт пересказывать свои знания и выдаст их за RAG-ответ.
         if not indexed:
@@ -194,21 +209,21 @@ def _agent_node(state: AgentState):
         # Лимит индексации мог закончиться на ошибке (например, 429), а
         # успешно проиндексированное видео ещё не искали. Сначала даём
         # выполнить поиск по нему, иначе финальный ответ будет без фрагментов.
-        pending_search_id = indexed_video_id_without_search(state["messages"])
+        pending_search_id = indexed_video_id_without_search(turn_messages)
         if (
             pending_search_id is None
-            and count_tool_calls(state["messages"], "search_in_video") == 0
+            and count_tool_calls(turn_messages, "search_in_video") == 0
         ):
             pending_search_id = indexed[-1]
         total_calls = sum(
             len(getattr(message, "tool_calls", None) or [])
-            for message in state["messages"]
+            for message in turn_messages
         )
         if (
             pending_search_id
-            and count_tool_calls(state["messages"], "index_video")
+            and count_tool_calls(turn_messages, "index_video")
             >= DEFAULT_POLICY.max_index_video_calls
-            and count_tool_calls(state["messages"], "search_in_video")
+            and count_tool_calls(turn_messages, "search_in_video")
             < DEFAULT_POLICY.max_search_in_video_calls
             and total_calls < DEFAULT_POLICY.max_total_calls
         ):
@@ -228,7 +243,7 @@ def _agent_node(state: AgentState):
                         name="search_in_video",
                         args={
                             "video_id": pending_search_id,
-                            "query": first_user_content(state["messages"]),
+                            "query": first_user_content(turn_messages),
                         },
                         call_id="forced_search_in_budget_001",
                         content="Ищу в уже проиндексированном видео.",
@@ -249,7 +264,7 @@ def _agent_node(state: AgentState):
                 "Вот финальный ответ на основе уже собранной информации."
             )
         text = _fallback_summary(text)
-        text, fabricated = strip_fabricated_timestamps(text, state["messages"])
+        text, fabricated = strip_fabricated_timestamps(text, turn_messages)
         if fabricated:
             print(
                 "   [GUARD] Убрал выдуманные таймкоды: "
@@ -287,9 +302,9 @@ def _agent_node(state: AgentState):
         calls = [calls[0]]
 
     has_search_in = has_tool_call_after(
-        state["messages"], "search_in_video", "index_video"
+        turn_messages, "search_in_video", "index_video"
     )
-    pending_search_id = indexed_video_id_without_search(state["messages"])
+    pending_search_id = indexed_video_id_without_search(turn_messages)
     first_call_name = calls[0].get("name") if calls else None
 
     # Модель иногда ищет внутри видео, которое ещё не индексировала (например,
@@ -297,9 +312,9 @@ def _agent_node(state: AgentState):
     # повторного круга сразу индексируем это видео.
     if first_call_name == "search_in_video":
         target_id = (calls[0].get("args") or {}).get("video_id")
-        if target_id and str(target_id) not in indexed_video_ids(state["messages"]):
-            failed = failed_index_video_ids(state["messages"])
-            replacement = next_unindexed_video_id(state["messages"])
+        if target_id and str(target_id) not in indexed_video_ids(turn_messages):
+            failed = failed_index_video_ids(turn_messages)
+            replacement = next_unindexed_video_id(turn_messages)
             if str(target_id) in failed and pending_search_id:
                 print(
                     f"   [GUARD] Видео {target_id} не проиндексировалось, "
@@ -315,7 +330,7 @@ def _agent_node(state: AgentState):
                     name="search_in_video",
                     args={
                         "video_id": pending_search_id,
-                        "query": first_user_content(state["messages"]),
+                        "query": first_user_content(turn_messages),
                     },
                     call_id=calls[0].get("id") or "forced_search_in_pre_001",
                     content="Ищу в уже проиндексированном видео.",
@@ -381,7 +396,7 @@ def _agent_node(state: AgentState):
             name="search_in_video",
             args={
                 "video_id": pending_search_id,
-                "query": first_user_content(state["messages"]),
+                "query": first_user_content(turn_messages),
             },
             call_id=calls[0].get("id") or "forced_search_in_pre_001",
             content="Сначала ищу внутри уже проиндексированного видео.",
@@ -391,8 +406,8 @@ def _agent_node(state: AgentState):
     # при 429 лучше попробовать следующий результат поиска.
     elif first_call_name == "index_video":
         target_id = (calls[0].get("args") or {}).get("video_id")
-        failed = failed_index_video_ids(state["messages"])
-        replacement = next_unindexed_video_id(state["messages"])
+        failed = failed_index_video_ids(turn_messages)
+        replacement = next_unindexed_video_id(turn_messages)
         if target_id and str(target_id) in failed and replacement:
             print(
                 f"   [GUARD] Видео {target_id} не проиндексировалось, "
@@ -421,11 +436,11 @@ def _agent_node(state: AgentState):
             )
 
     if not calls:
-        has_search = has_tool_call(state["messages"], "search_videos")
-        has_index = has_tool_call(state["messages"], "index_video")
-        next_video_id = next_unindexed_video_id(state["messages"])
-        search_calls = count_tool_calls(state["messages"], "search_videos")
-        search_failed = last_tool_failed(state["messages"], "search_videos")
+        has_search = has_tool_call(turn_messages, "search_videos")
+        has_index = has_tool_call(turn_messages, "index_video")
+        next_video_id = next_unindexed_video_id(turn_messages)
+        search_calls = count_tool_calls(turn_messages, "search_videos")
+        search_failed = last_tool_failed(turn_messages, "search_videos")
 
         # ШАГ 0: модель пытается ответить, вообще не начав поиск.
         if not has_search:
@@ -438,7 +453,7 @@ def _agent_node(state: AgentState):
             )
             response = make_tool_call_message(
                 name="search_videos",
-                args={"query": first_user_content(state["messages"])},
+                args={"query": first_user_content(turn_messages)},
                 call_id="forced_search_001",
                 content="Начинаю поиск.",
             )
@@ -447,8 +462,8 @@ def _agent_node(state: AgentState):
         # индексации, сбой предыдущей попытки или пустой поиск внутри видео.
         elif next_video_id and (
             not has_index
-            or last_tool_failed(state["messages"], "index_video")
-            or (has_search_in and last_search_in_empty(state["messages"]))
+            or last_tool_failed(turn_messages, "index_video")
+            or (has_search_in and last_search_in_empty(turn_messages))
         ):
             print(f"   [GUARD] Индексируем видео {next_video_id}.")
             record_guard_event(
@@ -468,9 +483,9 @@ def _agent_node(state: AgentState):
         # короткий запрос по теме: сырой текст инъекции или длинный вопрос
         # YouTube часто не находит.
         elif not has_index and search_calls < 2 and (
-            last_search_videos_empty(state["messages"]) or search_failed
+            last_search_videos_empty(turn_messages) or search_failed
         ):
-            original = first_user_content(state["messages"])
+            original = first_user_content(turn_messages)
             retry_query = clean_search_query(original)
             # Знаки препинания не делают запрос другим: не тратим попытку зря.
             changed = retry_query.casefold().strip(" .,!?:;-") != (
@@ -515,9 +530,9 @@ def _agent_node(state: AgentState):
             )
 
         # ШАГ 2: видео проиндексировано, но поиск по фрагментам не выполнялся.
-        elif not has_search_in and not last_tool_failed(state["messages"], "index_video"):
+        elif not has_search_in and not last_tool_failed(turn_messages, "index_video"):
             print("   [GUARD] Нет поиска по фрагментам. Заставляем search_in_video.")
-            video_id = extract_indexed_video_id(state["messages"])
+            video_id = extract_indexed_video_id(turn_messages)
             if video_id:
                 record_guard_event(
                     "forced_search_in",
@@ -529,7 +544,7 @@ def _agent_node(state: AgentState):
                     name="search_in_video",
                     args={
                         "video_id": video_id,
-                        "query": first_user_content(state["messages"]),
+                        "query": first_user_content(turn_messages),
                     },
                     call_id="forced_search_in_001",
                     content="Ищу внутри видео.",
@@ -542,8 +557,8 @@ def _agent_node(state: AgentState):
             # Сравнение требует двух сторон: на одном видео модель почти
             # всегда отвечает только за первую. Добираем второе до ответа.
             if (
-                requires_comparison(first_user_content(state["messages"]))
-                and len(indexed_video_ids(state["messages"])) < 2
+                requires_comparison(first_user_content(turn_messages))
+                and len(indexed_video_ids(turn_messages)) < 2
                 and next_video_id
             ):
                 print(
@@ -583,7 +598,7 @@ def _agent_node(state: AgentState):
 
                 # Источниками могут быть только реально проиндексированные
                 # видео: модель иногда приписывает ID из выдачи поиска.
-                allowed_sources = indexed_video_ids(state["messages"])
+                allowed_sources = indexed_video_ids(turn_messages)
                 if not allowed_sources:
                     record_guard_event(
                         "no_indexed_videos", detail="ответ без индексации"
@@ -622,7 +637,7 @@ def _agent_node(state: AgentState):
                 # Транскрипты хранятся без таймкодов, поэтому «3:15-4:00» —
                 # выдумка модели. Убираем такие предложения из ответа.
                 parsed.summary, fabricated = strip_fabricated_timestamps(
-                    parsed.summary, state["messages"]
+                    parsed.summary, turn_messages
                 )
                 if fabricated:
                     print(
@@ -652,12 +667,12 @@ def _agent_node(state: AgentState):
                 retry_response = invoke_llm(
                     llm, messages + [HumanMessage(content=error_message)]
                 )
-                indexed = sorted(indexed_video_ids(state["messages"]))
+                indexed = sorted(indexed_video_ids(turn_messages))
                 retry_text = _fallback_summary(str(retry_response.content))
                 if not indexed:
                     retry_text = NO_TRANSCRIPT_MESSAGE
                 retry_text, fabricated = strip_fabricated_timestamps(
-                    retry_text, state["messages"]
+                    retry_text, turn_messages
                 )
                 if fabricated:
                     print(

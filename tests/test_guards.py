@@ -2,11 +2,12 @@
 
 from types import SimpleNamespace
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from youtube_rag.agent.guards import (
     clean_search_query,
     count_tool_calls,
+    current_turn_messages,
     extract_indexed_video_id,
     extract_video_id,
     fabricated_timestamps,
@@ -24,6 +25,27 @@ from youtube_rag.agent.guards import (
     requires_comparison,
     strip_fabricated_timestamps,
 )
+
+
+def test_current_turn_messages_starts_from_last_human_message():
+    messages = [
+        HumanMessage(content="Старый вопрос"),
+        AIMessage(content="Старый ответ"),
+        HumanMessage(content="Новый вопрос"),
+        AIMessage(content="Промежуточный шаг"),
+    ]
+
+    turn = current_turn_messages(messages)
+
+    assert [getattr(message, "content", "") for message in turn] == [
+        "Новый вопрос",
+        "Промежуточный шаг",
+    ]
+
+
+def test_current_turn_messages_without_human_returns_all():
+    messages = [AIMessage(content="раз"), AIMessage(content="два")]
+    assert current_turn_messages(messages) == messages
 
 
 def test_extracts_video_id_from_search_result():
