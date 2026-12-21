@@ -28,7 +28,7 @@ from youtube_rag.agent.answer_format import (
     format_final_answer,
 )
 from youtube_rag.agent.debug import print_state_snapshot
-from youtube_rag.agent.governance import GovernancePolicy, check_budget
+from youtube_rag.agent.governance import DEFAULT_POLICY, check_budget
 from youtube_rag.agent.guards import (
     clean_search_query,
     count_tool_calls,
@@ -59,6 +59,7 @@ from youtube_rag.agent.prompts import (
     governance_warning,
 )
 from youtube_rag.agent.schemas import FinalAnswer
+from youtube_rag.agent.telemetry import record_guard_event
 from youtube_rag.config import CHECKPOINT_DB
 from youtube_rag.rag.tools import TOOLS
 
@@ -66,9 +67,6 @@ from youtube_rag.rag.tools import TOOLS
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
 
-
-# Лимиты вызовов инструментов; при необходимости выносятся в конфиг.
-POLICY = GovernancePolicy()
 
 MAX_HISTORY = 12
 
@@ -173,14 +171,16 @@ def _agent_node(state: AgentState):
     messages = [system_message] + history
 
     # --- ПРОВЕРКА БЮДЖЕТА (Governance) ---
-    can_call, reason = check_budget(state["messages"], POLICY)
+    can_call, reason = check_budget(state["messages"], DEFAULT_POLICY)
 
     if not can_call:
         print(f"   [GOVERNANCE] 🛑 Блокировка: {reason}")
+        record_guard_event("budget_exhausted", detail=reason)
         indexed = sorted(indexed_video_ids(state["messages"]))
         # Без успешно проиндексированного видео отвечать нельзя: модель
         # начнёт пересказывать свои знания и выдаст их за RAG-ответ.
         if not indexed:
+            record_guard_event("no_indexed_videos", detail="бюджет исчерпан")
             print(
                 "   [GUARD] Нет проиндексированных видео — "
                 "не отвечаем по знаниям модели."
@@ -207,14 +207,20 @@ def _agent_node(state: AgentState):
         if (
             pending_search_id
             and count_tool_calls(state["messages"], "index_video")
-            >= POLICY.max_index_video_calls
+            >= DEFAULT_POLICY.max_index_video_calls
             and count_tool_calls(state["messages"], "search_in_video")
-            < POLICY.max_search_in_video_calls
-            and total_calls < POLICY.max_total_calls
+            < DEFAULT_POLICY.max_search_in_video_calls
+            and total_calls < DEFAULT_POLICY.max_total_calls
         ):
             print(
                 "   [GUARD] Лимит индексации исчерпан, но поиск по "
                 f"проиндексированному видео не выполнялся. Ищем: {pending_search_id}."
+            )
+            record_guard_event(
+                "forced_search_in_budget",
+                tool="search_in_video",
+                detail=str(pending_search_id),
+                forced=True,
             )
             return {
                 "messages": [
@@ -249,6 +255,10 @@ def _agent_node(state: AgentState):
                 "   [GUARD] Убрал выдуманные таймкоды: "
                 + ", ".join(fabricated)
             )
+            record_guard_event(
+                "fabricated_timestamps_stripped",
+                detail=", ".join(fabricated),
+            )
         return {
             "messages": [
                 AIMessage(
@@ -268,6 +278,11 @@ def _agent_node(state: AgentState):
     # первый, иначе один шаг индексирует несколько видео и съедает бюджет.
     if len(calls) > 1:
         print(f"   [GUARD] Модель запросила {len(calls)} инструментов, оставляем первый.")
+        record_guard_event(
+            "multi_tool_calls",
+            tool=str(calls[0].get("name") or ""),
+            detail=f"запрошено вызовов: {len(calls)}",
+        )
         response = AIMessage(content=response.content or "", tool_calls=[calls[0]])
         calls = [calls[0]]
 
@@ -290,6 +305,12 @@ def _agent_node(state: AgentState):
                     f"   [GUARD] Видео {target_id} не проиндексировалось, "
                     f"ищем в уже проиндексированном: {pending_search_id}."
                 )
+                record_guard_event(
+                    "redirect_failed_video",
+                    tool="search_in_video",
+                    detail=f"{target_id} -> {pending_search_id}",
+                    forced=True,
+                )
                 response = make_tool_call_message(
                     name="search_in_video",
                     args={
@@ -304,6 +325,12 @@ def _agent_node(state: AgentState):
                     f"   [GUARD] Видео {target_id} не проиндексировалось, "
                     f"пробуем следующее: {replacement}."
                 )
+                record_guard_event(
+                    "forced_index_replacement",
+                    tool="index_video",
+                    detail=f"{target_id} -> {replacement}",
+                    forced=True,
+                )
                 response = make_tool_call_message(
                     name="index_video",
                     args={"video_id": replacement},
@@ -315,6 +342,7 @@ def _agent_node(state: AgentState):
                     "   [GUARD] Все найденные видео уже пробовали "
                     "индексировать, отвечать по ним нельзя."
                 )
+                record_guard_event("no_transcript", detail=str(target_id))
                 response = AIMessage(
                     content=format_final_answer(NO_TRANSCRIPT_MESSAGE, [])
                 )
@@ -322,6 +350,12 @@ def _agent_node(state: AgentState):
                 print(
                     f"   [GUARD] Видео {target_id} ещё не проиндексировано, "
                     "заменяем search_in_video на index_video."
+                )
+                record_guard_event(
+                    "forced_index_before_search",
+                    tool="index_video",
+                    detail=str(target_id),
+                    forced=True,
                 )
                 response = make_tool_call_message(
                     name="index_video",
@@ -336,6 +370,12 @@ def _agent_node(state: AgentState):
         print(
             f"   [GUARD] Нет поиска по видео {pending_search_id}, "
             "заменяем index_video на search_in_video."
+        )
+        record_guard_event(
+            "forced_search_before_index",
+            tool="search_in_video",
+            detail=str(pending_search_id),
+            forced=True,
         )
         response = make_tool_call_message(
             name="search_in_video",
@@ -358,6 +398,12 @@ def _agent_node(state: AgentState):
                 f"   [GUARD] Видео {target_id} не проиндексировалось, "
                 f"пробуем следующее: {replacement}."
             )
+            record_guard_event(
+                "forced_index_replacement",
+                tool="index_video",
+                detail=f"{target_id} -> {replacement}",
+                forced=True,
+            )
             response = make_tool_call_message(
                 name="index_video",
                 args={"video_id": replacement},
@@ -369,6 +415,7 @@ def _agent_node(state: AgentState):
                 "   [GUARD] Все найденные видео уже пробовали "
                 "индексировать, отвечать по ним нельзя."
             )
+            record_guard_event("no_transcript", detail=str(target_id))
             response = AIMessage(
                 content=format_final_answer(NO_TRANSCRIPT_MESSAGE, [])
             )
@@ -383,6 +430,12 @@ def _agent_node(state: AgentState):
         # ШАГ 0: модель пытается ответить, вообще не начав поиск.
         if not has_search:
             print("   [GUARD] Модель не начала поиск. Заставляем search_videos.")
+            record_guard_event(
+                "forced_search",
+                tool="search_videos",
+                detail="search_videos отсутствовал",
+                forced=True,
+            )
             response = make_tool_call_message(
                 name="search_videos",
                 args={"query": first_user_content(state["messages"])},
@@ -398,6 +451,12 @@ def _agent_node(state: AgentState):
             or (has_search_in and last_search_in_empty(state["messages"]))
         ):
             print(f"   [GUARD] Индексируем видео {next_video_id}.")
+            record_guard_event(
+                "forced_index",
+                tool="index_video",
+                detail=str(next_video_id),
+                forced=True,
+            )
             response = make_tool_call_message(
                 name="index_video",
                 args={"video_id": next_video_id},
@@ -422,6 +481,12 @@ def _agent_node(state: AgentState):
                     "   [GUARD] Поиск не дал видео. "
                     f"Повторяем с запросом: {retry_query}"
                 )
+                record_guard_event(
+                    "forced_search_retry",
+                    tool="search_videos",
+                    detail=retry_query,
+                    forced=True,
+                )
                 response = make_tool_call_message(
                     name="search_videos",
                     args={"query": retry_query},
@@ -429,6 +494,10 @@ def _agent_node(state: AgentState):
                     content="Уточняю поисковый запрос.",
                 )
             else:
+                record_guard_event(
+                    "no_transcript",
+                    detail="пустой поиск, уточнить запрос не удалось",
+                )
                 response = AIMessage(
                     content=format_final_answer(
                         "Не удалось получить транскрипт ни одного из найденных видео.",
@@ -437,6 +506,7 @@ def _agent_node(state: AgentState):
                 )
 
         elif not has_index:
+            record_guard_event("no_transcript", detail="нет индексации видео")
             response = AIMessage(
                 content=format_final_answer(
                     "Не удалось получить транскрипт ни одного из найденных видео.",
@@ -449,6 +519,12 @@ def _agent_node(state: AgentState):
             print("   [GUARD] Нет поиска по фрагментам. Заставляем search_in_video.")
             video_id = extract_indexed_video_id(state["messages"])
             if video_id:
+                record_guard_event(
+                    "forced_search_in",
+                    tool="search_in_video",
+                    detail=str(video_id),
+                    forced=True,
+                )
                 response = make_tool_call_message(
                     name="search_in_video",
                     args={
@@ -472,6 +548,12 @@ def _agent_node(state: AgentState):
             ):
                 print(
                     f"   [GUARD] Для сравнения индексируем ещё видео {next_video_id}."
+                )
+                record_guard_event(
+                    "forced_comparison_video",
+                    tool="index_video",
+                    detail=str(next_video_id),
+                    forced=True,
                 )
                 return {
                     "messages": [
@@ -503,6 +585,9 @@ def _agent_node(state: AgentState):
                 # видео: модель иногда приписывает ID из выдачи поиска.
                 allowed_sources = indexed_video_ids(state["messages"])
                 if not allowed_sources:
+                    record_guard_event(
+                        "no_indexed_videos", detail="ответ без индексации"
+                    )
                     print(
                         "   [GUARD] Нет проиндексированных видео — "
                         "не отвечаем по знаниям модели."
@@ -516,7 +601,23 @@ def _agent_node(state: AgentState):
                             )
                         ]
                     }
-                filtered = filter_sources(parsed.sources, allowed_sources)
+                raw_sources = list(parsed.sources)
+                filtered = filter_sources(raw_sources, allowed_sources)
+                if filtered != raw_sources:
+                    removed = [s for s in raw_sources if s not in filtered]
+                    record_guard_event(
+                        "sources_filtered",
+                        detail=(
+                            "убраны источники: " + ", ".join(removed)
+                            if removed
+                            else "убраны дубликаты источников"
+                        ),
+                    )
+                if not filtered:
+                    record_guard_event(
+                        "sources_fallback",
+                        detail="все источники не проиндексированы; подставлены ID индексации",
+                    )
                 parsed.sources = filtered or sorted(allowed_sources)
                 # Транскрипты хранятся без таймкодов, поэтому «3:15-4:00» —
                 # выдумка модели. Убираем такие предложения из ответа.
@@ -528,6 +629,10 @@ def _agent_node(state: AgentState):
                         "   [GUARD] Убрал выдуманные таймкоды: "
                         + ", ".join(fabricated)
                     )
+                    record_guard_event(
+                        "fabricated_timestamps_stripped",
+                        detail=", ".join(fabricated),
+                    )
 
                 # Приводим ответ к виду, который ожидает Streamlit.
                 final_text = format_final_answer(parsed.summary, parsed.sources)
@@ -536,6 +641,9 @@ def _agent_node(state: AgentState):
 
             except Exception as error:
                 print(f"   [PYDANTIC] ❌ Ошибка валидации: {error}")
+                record_guard_event(
+                    "json_validation_failed", detail=str(error)[:200]
+                )
                 # Одна повторная попытка с текстом ошибки в промпте.
                 error_message = (
                     f"Твой JSON не прошел валидацию. Ошибка: {error}. "
@@ -555,6 +663,10 @@ def _agent_node(state: AgentState):
                     print(
                         "   [GUARD] Убрал выдуманные таймкоды: "
                         + ", ".join(fabricated)
+                    )
+                    record_guard_event(
+                        "fabricated_timestamps_stripped",
+                        detail=", ".join(fabricated),
                     )
                 response = AIMessage(
                     content=ensure_final_answer(

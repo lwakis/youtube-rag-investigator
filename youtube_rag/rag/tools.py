@@ -16,6 +16,14 @@ from youtube_rag.config import (
 )
 from youtube_rag.rag.reranker import rerank_chunks
 from youtube_rag.rag.store import get_vectorstore
+from youtube_rag.rag.tool_results import (
+    STATUS_EMPTY,
+    STATUS_ERROR,
+    STATUS_NOT_INDEXED,
+    STATUS_OK,
+    STATUS_UNAVAILABLE,
+    make_result,
+)
 from youtube_rag.timing import stage
 from youtube_rag.utils.cookies import load_netscape_cookies
 
@@ -79,20 +87,25 @@ def fixture_video_ids() -> tuple[str, ...]:
     return tuple(_FIXTURES)
 
 
-@tool
-def search_videos(query: str) -> str:
+@tool(response_format="content_and_artifact")
+def search_videos(query: str) -> tuple[str, dict]:
     """Поиск видео на YouTube. Возвращает названия и ID (топ-3 результата)."""
     print(f"   [REAL] Ищем: {query}")
 
     with stage("search_videos"):
         if _FIXTURE_ACTIVE:
             if _FIXTURE_SEARCH_MODE == "empty" or not _FIXTURES:
-                return "Видео не найдены."
+                return make_result("Видео не найдены.", STATUS_EMPTY, video_ids=[])
+            video_ids = list(_FIXTURES)
             results = [
                 f"'{entry['title']}' (ID: {video_id})"
                 for video_id, entry in _FIXTURES.items()
             ]
-            return "Найдено видео: " + ", ".join(results)
+            return make_result(
+                "Найдено видео: " + ", ".join(results),
+                STATUS_OK,
+                video_ids=video_ids,
+            )
 
         # yt-dlp используется только для поиска: в этом режиме он реже упирается
         # в лимиты, чем при загрузке субтитров.
@@ -114,36 +127,50 @@ def search_videos(query: str) -> str:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(f"ytsearch3:{query}", download=False)
                 results = []
+                video_ids = []
                 for entry in info.get("entries", []):
                     title = entry.get("title", "Unknown")
                     video_id = entry.get("id")
                     if video_id:
+                        video_ids.append(str(video_id))
                         results.append(f"'{title}' (ID: {video_id})")
                 if not results:
-                    return "Видео не найдены."
-                return "Найдено видео: " + ", ".join(results)
+                    return make_result(
+                        "Видео не найдены.",
+                        STATUS_EMPTY,
+                        video_ids=[],
+                    )
+                return make_result(
+                    "Найдено видео: " + ", ".join(results),
+                    STATUS_OK,
+                    video_ids=video_ids,
+                )
         except Exception as error:
-            return f"Ошибка при поиске: {error}"
+            return make_result(
+                f"Ошибка при поиске: {error}",
+                STATUS_ERROR,
+                video_ids=[],
+            )
 
 
-def _download_subtitles(video_id: str) -> str:
+def _download_subtitles(video_id: str) -> tuple[str, str]:
     """Скачивает транскрипт через tubescrape (обходит 429)."""
     print(f"   [TUBESCRAPE] Получаем субтитры: {video_id}")
     try:
         with YouTube(cookies=load_netscape_cookies()) as youtube:
             transcript = youtube.get_transcript(video_id)
             if transcript and transcript.text:
-                return transcript.text
-            return "Транскрипт недоступен."
+                return transcript.text, STATUS_OK
+            return "Транскрипт недоступен.", STATUS_UNAVAILABLE
     except Exception as error:
         return (
             "Ошибка получения транскрипта через tubescrape "
             f"({type(error).__name__}): {str(error)[:200]}"
-        )
+        ), STATUS_ERROR
 
 
-@tool
-def index_video(video_id: str) -> str:
+@tool(response_format="content_and_artifact")
+def index_video(video_id: str) -> tuple[str, dict]:
     """Скачивает транскрипт видео, режет на куски и сохраняет в базу знаний для поиска."""
     print(f"   [RAG] Индексируем видео: {video_id}")
 
@@ -152,16 +179,26 @@ def index_video(video_id: str) -> str:
         if _FIXTURE_ACTIVE:
             if fixture is None:
                 # Офлайн-режим не должен случайно уходить в сеть за YouTube.
-                return "Транскрипт недоступен."
+                return make_result(
+                    "Транскрипт недоступен.",
+                    STATUS_UNAVAILABLE,
+                    video_id=video_id,
+                )
             mode = fixture["mode"]
             if mode == "error":
                 detail = fixture["error"] or DEFAULT_FIXTURE_ERROR
-                return (
+                return make_result(
                     "Ошибка получения транскрипта через tubescrape "
-                    f"(RequestError): {detail}"
+                    f"(RequestError): {detail}",
+                    STATUS_ERROR,
+                    video_id=video_id,
                 )
             if mode == "unavailable":
-                return "Транскрипт недоступен."
+                return make_result(
+                    "Транскрипт недоступен.",
+                    STATUS_UNAVAILABLE,
+                    video_id=video_id,
+                )
 
         vectorstore = get_vectorstore()
 
@@ -169,16 +206,22 @@ def index_video(video_id: str) -> str:
         existing = vectorstore.get(where={"video_id": video_id})
         if existing and existing["ids"]:
             if not _FIXTURE_ACTIVE:
-                return f"Видео {video_id} уже проиндексировано. Можно искать."
+                return make_result(
+                    f"Видео {video_id} уже проиндексировано. Можно искать.",
+                    STATUS_OK,
+                    video_id=video_id,
+                    already_indexed=True,
+                )
             # Фикстура могла измениться между прогонами: переиндексируем.
             vectorstore.delete(where={"video_id": video_id})
 
         if _FIXTURE_ACTIVE:
             text = fixture["transcript"] if fixture is not None else ""
+            text_status = STATUS_OK
         else:
-            text = _download_subtitles(video_id)
-        if "Ошибка" in text or "недоступен" in text.lower():
-            return text
+            text, text_status = _download_subtitles(video_id)
+        if text_status != STATUS_OK:
+            return make_result(text, text_status, video_id=video_id)
 
         # Чанки с перекрытием сохраняют контекст на границах.
         text_splitter = RecursiveCharacterTextSplitter(
@@ -195,14 +238,16 @@ def index_video(video_id: str) -> str:
         ids = [f"{video_id}_{index}" for index in range(len(chunks))]
         vectorstore.add_texts(texts=chunks, metadatas=metadatas, ids=ids)
 
-        return (
+        return make_result(
             f"Успех! Видео {video_id} проиндексировано. "
-            f"Создано {len(chunks)} фрагментов."
+            f"Создано {len(chunks)} фрагментов.",
+            STATUS_OK,
+            video_id=video_id,
         )
 
 
-@tool
-def search_in_video(video_id: str, query: str) -> str:
+@tool(response_format="content_and_artifact")
+def search_in_video(video_id: str, query: str) -> tuple[str, dict]:
     """Ищет информацию внутри конкретного видео по смыслу, используя аналитика (Reranker)."""
     print(f"   [RAG] Ищем '{query}' в видео {video_id}")
     vectorstore = get_vectorstore()
@@ -212,9 +257,11 @@ def search_in_video(video_id: str, query: str) -> str:
         # а модель потратит вызов и решит, что информации нет.
         existing = vectorstore.get(where={"video_id": video_id})
         if not existing or not existing["ids"]:
-            return (
+            return make_result(
                 f"Видео {video_id} ещё не проиндексировано. "
-                "Сначала вызови index_video для этого видео, затем повтори поиск."
+                "Сначала вызови index_video для этого видео, затем повтори поиск.",
+                STATUS_NOT_INDEXED,
+                video_id=video_id,
             )
 
         # 1. Bi-Encoder быстро достаёт кандидатов из Chroma.
@@ -225,7 +272,11 @@ def search_in_video(video_id: str, query: str) -> str:
         )
 
     if not results:
-        return "В этом видео не найдено информации по запросу."
+        return make_result(
+            "В этом видео не найдено информации по запросу.",
+            STATUS_EMPTY,
+            video_id=video_id,
+        )
 
     # 2. Cross-Encoder точнее оценивает пары «вопрос — фрагмент» и оставляет top_k.
     raw_chunks = [doc.page_content for doc in results]
@@ -233,11 +284,19 @@ def search_in_video(video_id: str, query: str) -> str:
         best_chunks = rerank_chunks(query, raw_chunks, top_k=RERANKER_TOP_K)
 
     if not best_chunks:
-        return "В этом видео не найдено информации по запросу."
+        return make_result(
+            "В этом видео не найдено информации по запросу.",
+            STATUS_EMPTY,
+            video_id=video_id,
+        )
 
     # 3. Возвращаем фрагменты одним текстом, чтобы модель видела их в контексте.
     context = "\n\n---\n\n".join(best_chunks)
-    return f"Найденные фрагменты (отфильтровано аналитиком):\n{context}"
+    return make_result(
+        f"Найденные фрагменты (отфильтровано аналитиком):\n{context}",
+        STATUS_OK,
+        video_id=video_id,
+    )
 
 
 TOOLS = [search_videos, index_video, search_in_video]

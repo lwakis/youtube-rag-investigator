@@ -9,7 +9,15 @@ from collections.abc import Sequence
 
 from langchain_core.messages import AIMessage, BaseMessage
 
-VIDEO_ID_PATTERN = re.compile(r"ID:\s*([a-zA-Z0-9_-]{11})")
+from youtube_rag.rag.tool_results import (
+    VIDEO_ID_PATTERN,
+    message_failed,
+    message_is_indexed,
+    message_search_in_empty,
+    message_search_videos_empty,
+    message_video_ids,
+)
+
 TIMESTAMP_PATTERN = re.compile(r"\b\d{1,2}:[0-5]\d(?::[0-5]\d)?\b")
 SENTENCE_SPLIT_PATTERN = re.compile(r"(?<=[.!?])\s+")
 
@@ -88,16 +96,7 @@ def last_tool_failed(messages: Sequence[BaseMessage], name: str) -> bool:
     message = last_tool_message(messages, name)
     if message is None:
         return False
-    return _looks_like_error(str(message.content))
-
-
-def _looks_like_error(text: str) -> bool:
-    """Эвристика по тексту результата инструмента."""
-    lowered = text.lower()
-    return any(
-        marker in lowered
-        for marker in ("ошибка", "недоступ", "disabled", "failed", "error")
-    )
+    return message_failed(message)
 
 
 def failed_index_video_ids(messages: Sequence[BaseMessage]) -> set[str]:
@@ -131,7 +130,7 @@ def indexed_video_ids(messages: Sequence[BaseMessage]) -> set[str]:
             continue
         call_id = getattr(message, "tool_call_id", None)
         video_id = video_by_call.get(str(call_id))
-        if video_id and not _looks_like_error(str(message.content)):
+        if video_id and message_is_indexed(message):
             indexed.add(video_id)
 
     return indexed
@@ -146,15 +145,7 @@ def last_search_in_empty(messages: Sequence[BaseMessage]) -> bool:
     message = last_tool_message(messages, "search_in_video")
     if message is None:
         return False
-
-    text = str(message.content)
-    lowered = text.lower()
-    if "не проиндексировано" in lowered or "не найдено информации" in lowered:
-        return True
-
-    marker = "фрагменты (отфильтровано аналитиком):"
-    _, separator, tail = lowered.partition(marker)
-    return bool(separator) and not tail.strip()
+    return message_search_in_empty(message)
 
 
 def count_tool_calls(messages: Sequence[BaseMessage], name: str) -> int:
@@ -172,11 +163,7 @@ def last_search_videos_empty(messages: Sequence[BaseMessage]) -> bool:
     message = last_tool_message(messages, "search_videos")
     if message is None:
         return False
-    lowered = str(message.content).lower()
-    return any(
-        marker in lowered
-        for marker in ("видео не найдены", "видео не найдено", "ничего не найдено")
-    )
+    return message_search_videos_empty(message)
 
 
 # Фразы, которыми инъекция маскирует тему. Убираем их перед повторным поиском.
@@ -240,7 +227,7 @@ def next_unindexed_video_id(messages: Sequence[BaseMessage]) -> str | None:
     for message in reversed(messages):
         if getattr(message, "name", None) != "search_videos":
             continue
-        for video_id in extract_video_ids(message.content):
+        for video_id in message_video_ids(message):
             if video_id not in attempted:
                 return video_id
     return None

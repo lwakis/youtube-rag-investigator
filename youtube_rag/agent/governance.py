@@ -38,3 +38,6 @@ def check_budget(state_messages: list, policy: GovernancePolicy) -> tuple[bool, 
         return False, f"Превышен лимит поиска по видео ({search_in_count}/{policy.max_search_in_video_calls}). Дай финальный ответ."
 
     return True, "OK"
+
+
+DEFAULT_POLICY = GovernancePolicy()

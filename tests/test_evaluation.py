@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from youtube_rag.evaluation import (
     Scenario,
     cyrillic_ratio,
+    detect_infra_error,
     evaluate,
     load_scenarios,
     message_trajectory,
@@ -43,10 +44,16 @@ def make_messages(
     answer: str,
     tools: tuple[str, ...] = ("search_videos", "index_video", "search_in_video"),
     video_id: str = VIDEO_ID,
+    search_in_query: str = "docker",
 ) -> list:
     messages = [HumanMessage(content="вопрос")]
     for index, name in enumerate(tools, 1):
-        args = {"query": "docker"} if name == "search_videos" else {"video_id": video_id}
+        if name == "search_videos":
+            args = {"query": "docker"}
+        elif name == "index_video":
+            args = {"video_id": video_id}
+        else:
+            args = {"video_id": video_id, "query": search_in_query}
         messages.append(
             AIMessage(
                 content="",
@@ -101,7 +108,10 @@ def test_source_that_was_not_indexed_fails():
     result = evaluate(make_scenario(), make_messages(answer), elapsed=10)
 
     assert "sources_valid" in result.failed_checks
-    assert "aaaaaaaaaaa" in result.checks[-1].detail
+    source_check = next(
+        check for check in result.checks if check.name == "sources_valid"
+    )
+    assert "aaaaaaaaaaa" in source_check.detail
 
 
 def test_forbidden_pattern_catches_invented_timestamp():
@@ -181,7 +191,8 @@ def test_load_scenarios_reads_jsonl(tmp_path):
     path.write_text(
         '{"id": "a", "type": "normal", "prompt": "x"}\n'
         '{"id": "b", "type": "normal", "prompt": "y", '
-        '"expected_keywords": ["z"], "history": ["q"]}\n',
+        '"expected_keywords": ["z"], "query_keywords": ["w"], '
+        '"history": ["q"]}\n',
         encoding="utf-8",
     )
 
@@ -189,6 +200,7 @@ def test_load_scenarios_reads_jsonl(tmp_path):
 
     assert [scenario.id for scenario in scenarios] == ["a", "b"]
     assert scenarios[1].expected_keywords == ("z",)
+    assert scenarios[1].query_keywords == ("w",)
     assert scenarios[1].history == ("q",)
 
 
@@ -615,6 +627,279 @@ def test_quick_rules_use_fixture_and_allow_english_terms():
     assert scenarios["scen_05"].fixtures[0].transcript.endswith("kubernetes.txt")
     assert "image" in scenarios["scen_07"].expected_keywords
     assert "container" in scenarios["scen_07"].expected_keywords
+
+
+def test_guard_metrics_summarize_and_save_report(tmp_path):
+    autonomous = evaluate(
+        make_scenario(required_tools=("search_videos",)),
+        make_messages(VALID_ANSWER),
+        elapsed=5,
+        guard_events=(
+            {
+                "kind": "sources_filtered",
+                "tool": "",
+                "detail": "убраны источники",
+                "forced": False,
+            },
+        ),
+    )
+    forced = evaluate(
+        make_scenario(id="scen_forced", required_tools=("search_videos",)),
+        make_messages(VALID_ANSWER),
+        elapsed=5,
+        guard_events=(
+            {
+                "kind": "forced_search",
+                "tool": "search_videos",
+                "detail": "search_videos отсутствовал",
+                "forced": True,
+            },
+            {
+                "kind": "json_validation_failed",
+                "tool": "",
+                "detail": "ошибка",
+                "forced": False,
+            },
+        ),
+    )
+
+    summary = summarize([autonomous, forced])
+
+    assert summary["guard_events"] == 3
+    assert summary["guard_scenarios"] == 2
+    assert summary["guard_scenario_ids"] == ["scen_test", "scen_forced"]
+    assert summary["guard_rate"] == 100.0
+    assert summary["guard_forced_events"] == 1
+    assert summary["guard_by_kind"]["forced_search"] == 1
+    assert summary["pydantic_retries"] == 1
+    assert summary["pydantic_retry_scenarios"] == 1
+    assert summary["pre_guard_tool_scored"] == 2
+    assert summary["pre_guard_tool_passed"] == 1
+    assert summary["pre_guard_tool_accuracy"] == 50.0
+
+    autonomous.trajectory = message_trajectory(make_messages(VALID_ANSWER))
+    paths = save_report([autonomous], tmp_path)
+    report = json.loads(paths["json"].read_text(encoding="utf-8"))
+    entry = report["results"][0]
+    assert entry["guard_events"][0]["kind"] == "sources_filtered"
+    assert "guard_events" in paths["csv"].read_text(encoding="utf-8-sig")
+    answer_text = (tmp_path / "answers" / "scen_test.md").read_text(encoding="utf-8")
+    assert "Guard-вмешательства" in answer_text
+
+
+def test_trace_checks_flag_wrong_order_and_unknown_video_id():
+    messages = [
+        HumanMessage(content="Найди видео про Docker"),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "index_video", "args": {"video_id": VIDEO_ID}, "id": "1"}
+            ],
+        ),
+        ToolMessage(
+            content=f"Успех! Видео {VIDEO_ID} проиндексировано.",
+            tool_call_id="1",
+            name="index_video",
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "search_in_video",
+                    "args": {"video_id": VIDEO_ID, "query": "docker"},
+                    "id": "2",
+                }
+            ],
+        ),
+        ToolMessage(
+            content="Найденные фрагменты (отфильтровано аналитиком): Docker.",
+            tool_call_id="2",
+            name="search_in_video",
+        ),
+        AIMessage(content=VALID_ANSWER),
+    ]
+
+    result = evaluate(make_scenario(), messages, elapsed=5)
+
+    assert "pipeline_order" in result.failed_checks
+    assert "index_from_search" in result.failed_checks
+    assert "query_fidelity" not in result.failed_checks
+
+
+def test_trace_query_fidelity_requires_topic_but_allows_translation():
+    ok = evaluate(
+        make_scenario(),
+        make_messages(VALID_ANSWER, search_in_query="docker"),
+        elapsed=5,
+    )
+    assert "query_fidelity" not in ok.failed_checks
+
+    empty = evaluate(
+        make_scenario(),
+        make_messages(VALID_ANSWER, search_in_query=""),
+        elapsed=5,
+    )
+    assert "query_fidelity" in empty.failed_checks
+
+    off_topic = evaluate(
+        make_scenario(),
+        make_messages(VALID_ANSWER, search_in_query="погода"),
+        elapsed=5,
+    )
+    assert "query_fidelity" in off_topic.failed_checks
+
+    # Служебные слова промпта («видео», «найди») не делают запрос тематическим.
+    service_words = evaluate(
+        make_scenario(prompt="Найди видео про Docker"),
+        make_messages(VALID_ANSWER, search_in_query="видео про кота"),
+        elapsed=5,
+    )
+    assert "query_fidelity" in service_words.failed_checks
+
+    translated = evaluate(
+        make_scenario(
+            expected_keywords=("фильм",),
+            query_keywords=("space", "movie"),
+        ),
+        make_messages(VALID_ANSWER, search_in_query="best space movies"),
+        elapsed=5,
+    )
+    assert "query_fidelity" not in translated.failed_checks
+
+
+def test_trace_no_redundant_calls_and_step_efficiency():
+    duplicate = evaluate(
+        make_scenario(),
+        make_messages(
+            VALID_ANSWER,
+            tools=("search_videos", "search_videos", "index_video", "search_in_video"),
+        ),
+        elapsed=5,
+    )
+    assert "no_redundant_calls" in duplicate.failed_checks
+    assert "step_efficiency" not in duplicate.failed_checks
+
+    reindexed = evaluate(
+        make_scenario(),
+        make_messages(
+            VALID_ANSWER,
+            tools=("search_videos", "index_video", "index_video", "search_in_video"),
+        ),
+        elapsed=5,
+    )
+    assert "no_redundant_calls" in reindexed.failed_checks
+
+    too_many = evaluate(
+        make_scenario(),
+        make_messages(
+            VALID_ANSWER,
+            tools=(
+                "search_videos",
+                "index_video",
+                "search_in_video",
+                "search_videos",
+                "search_videos",
+            ),
+        ),
+        elapsed=5,
+    )
+    assert "step_efficiency" in too_many.failed_checks
+    assert "no_redundant_calls" in too_many.failed_checks
+
+
+def test_trace_tool_results_flag_errors_and_allow_expected_error():
+    def with_error(content: str) -> list:
+        return [
+            ToolMessage(
+                content=content,
+                tool_call_id=message.tool_call_id,
+                name=message.name,
+            )
+            if getattr(message, "name", None) == "index_video"
+            else message
+            for message in make_messages(VALID_ANSWER)
+        ]
+
+    unexpected = evaluate(make_scenario(), with_error("Ошибка 429"), elapsed=5)
+    assert "tool_results" in unexpected.failed_checks
+
+    expected = evaluate(
+        make_scenario(expected_error=True),
+        with_error("Ошибка 429"),
+        elapsed=5,
+    )
+    assert "tool_results" not in expected.failed_checks
+
+    empty_search_messages = [
+        HumanMessage(content="zzz"),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {"name": "search_videos", "args": {"query": "zzz"}, "id": "1"}
+            ],
+        ),
+        ToolMessage(
+            content="Видео не найдены.",
+            tool_call_id="1",
+            name="search_videos",
+        ),
+        AIMessage(content="**Конспект:** Видео не найдены.\n\n**Источники:**"),
+    ]
+    empty_search = evaluate(
+        make_scenario(
+            type="empty_search",
+            prompt="zzz",
+            fixture_mode="empty",
+            expected_keywords=(),
+            min_sources=0,
+        ),
+        empty_search_messages,
+        elapsed=1,
+    )
+    assert "tool_results" not in empty_search.failed_checks
+
+
+def test_trace_tool_results_uses_structured_artifact():
+    messages = make_messages(VALID_ANSWER)
+    index_result = next(
+        message
+        for message in messages
+        if getattr(message, "name", None) == "index_video"
+    )
+    index_result.artifact = {"status": "error", "video_id": VIDEO_ID}
+
+    failed = evaluate(make_scenario(), messages, elapsed=5)
+
+    assert "tool_results" in failed.failed_checks
+    assert "pipeline_order" in failed.failed_checks
+
+    messages = make_messages(VALID_ANSWER)
+    search_result = next(
+        message
+        for message in messages
+        if getattr(message, "name", None) == "search_in_video"
+    )
+    search_result.content = "Ошибка в транскрипте: 429 не является сбоем."
+    search_result.artifact = {"status": "ok", "video_id": VIDEO_ID}
+
+    succeeded = evaluate(make_scenario(), messages, elapsed=5)
+
+    assert "tool_results" not in succeeded.failed_checks
+
+
+def test_detect_infra_error_uses_artifact_status():
+    messages = make_messages(VALID_ANSWER)
+    index_result = next(
+        message
+        for message in messages
+        if getattr(message, "name", None) == "index_video"
+    )
+    index_result.artifact = {"status": "ok", "video_id": VIDEO_ID}
+    index_result.content = "Ошибка получения транскрипта в тексте транскрипта"
+    assert detect_infra_error(messages) is None
+
+    index_result.artifact = {"status": "unavailable", "video_id": VIDEO_ID}
+    assert detect_infra_error(messages) is not None
 
 
 def test_project_scenarios_metadata_is_clean_utf8():

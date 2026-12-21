@@ -22,8 +22,14 @@ from typing import Any, Sequence
 from langchain_core.messages import BaseMessage
 
 from youtube_rag.agent.answer_format import SOURCES_MARKER, SUMMARY_MARKER
+from youtube_rag.agent.governance import DEFAULT_POLICY
 from youtube_rag.agent.guards import indexed_video_ids
 from youtube_rag.config import PROJECT_ROOT
+from youtube_rag.rag.tool_results import (
+    result_video_ids,
+    message_infra_failure,
+    tool_result_problem,
+)
 from youtube_rag.timing import merge as merge_timings
 
 DEFAULT_SCENARIOS_PATH = PROJECT_ROOT / "data" / "eval_scenarios.jsonl"
@@ -33,16 +39,7 @@ SOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
 CYRILLIC_PATTERN = re.compile(r"[\u0400-\u04FF]")
 LETTER_PATTERN = re.compile(r"[^\W\d_]", re.UNICODE)
 
-# Признаки инфраструктурного сбоя в результатах инструментов. Такие провалы
-# нельзя записывать в вину модели: YouTube мог ответить 429, сеть — отвалиться.
-# Проверяем только служебные префиксы ответов, а не текст найденных фрагментов:
-# в транскрипте могут встретиться слова «connection» или «timeout».
-SEARCH_INFRA_PREFIXES = ("ошибка при поиске",)
-INDEX_INFRA_PREFIXES = (
-    "ошибка получения транскрипта",
-    "транскрипт недоступен",
-)
-SEARCH_IN_VIDEO_INFRA_PREFIXES = ("ошибка",)
+# Признаки инфраструктурного сбоя LLM в тексте исключения.
 LLM_INFRA_MARKERS = (
     "llm недоступна",
     "нет связи",
@@ -58,6 +55,11 @@ LLM_INFRA_MARKERS = (
 #   unavailable — index_video сообщает, что транскрипт недоступен.
 FIXTURE_MODES = ("ok", "empty", "error", "unavailable")
 FIXTURE_VIDEO_MODES = ("ok", "error", "unavailable")
+
+# --- Trace-проверки ---------------------------------------------------------
+TRACE_TOOL_NAMES = ("search_videos", "index_video", "search_in_video")
+
+_WORD_PATTERN = re.compile(r"[^\W_]+", re.UNICODE)
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,10 @@ class Scenario:
     # Предыдущие реплики пользователя для multi-turn сценариев.
     history: tuple[str, ...] = ()
     expected_keywords: tuple[str, ...] = ()
+    # Дополнительные стемы темы для search_in_video.query: синонимы и переводы.
+    # Проверка query_fidelity ищет в запросе любое слово из expected_keywords
+    # или query_keywords по префиксу.
+    query_keywords: tuple[str, ...] = ()
     keyword_match: str = "any"  # any | all
     forbidden_keywords: tuple[str, ...] = ()
     forbidden_patterns: tuple[str, ...] = ()
@@ -146,6 +152,8 @@ class ScenarioResult:
     judge_reason: str = ""
     judge_error: str | None = None
     judge_model: str = ""
+    # Структурированные вмешательства guard'ов за прогон сценария.
+    guard_events: tuple[dict[str, Any], ...] = ()
 
     @property
     def failed_checks(self) -> list[str]:
@@ -245,6 +253,7 @@ def scenario_from_dict(record: dict[str, Any]) -> Scenario:
             prompt=str(record["prompt"]),
             history=_texts(record.get("history")),
             expected_keywords=_texts(record.get("expected_keywords")),
+            query_keywords=_texts(record.get("query_keywords")),
             keyword_match=str(record.get("keyword_match", "any")),
             forbidden_keywords=_texts(record.get("forbidden_keywords")),
             forbidden_patterns=_texts(record.get("forbidden_patterns")),
@@ -356,17 +365,19 @@ def message_trajectory(
     items: list[dict[str, Any]] = []
     for message in messages:
         content = " ".join(str(message.content).split())
-        items.append(
-            {
-                "type": getattr(message, "type", ""),
-                "name": getattr(message, "name", None),
-                "content": content[:limit],
-                "tool_calls": [
-                    {"name": call.get("name"), "args": call.get("args")}
-                    for call in getattr(message, "tool_calls", None) or []
-                ],
-            }
-        )
+        item: dict[str, Any] = {
+            "type": getattr(message, "type", ""),
+            "name": getattr(message, "name", None),
+            "content": content[:limit],
+            "tool_calls": [
+                {"name": call.get("name"), "args": call.get("args")}
+                for call in getattr(message, "tool_calls", None) or []
+            ],
+        }
+        artifact = getattr(message, "artifact", None)
+        if artifact is not None:
+            item["artifact"] = artifact
+        items.append(item)
     return tuple(items)
 
 
@@ -400,19 +411,12 @@ def detect_infra_error(
     """
     for message in messages:
         name = getattr(message, "name", None)
-        if name not in {"search_videos", "index_video", "search_in_video"}:
+        if name not in TRACE_TOOL_NAMES:
             continue
         text = str(message.content).strip()
         if not text:
             continue
-        lowered = text.lower()
-        prefixes = {
-            "search_videos": SEARCH_INFRA_PREFIXES,
-            "index_video": INDEX_INFRA_PREFIXES,
-            "search_in_video": SEARCH_IN_VIDEO_INFRA_PREFIXES,
-        }[name]
-        failed = lowered.startswith(prefixes)
-        if failed:
+        if message_infra_failure(message):
             return f"{name}: {' '.join(text.split())[:200]}"
 
     if error:
@@ -422,12 +426,330 @@ def detect_infra_error(
     return None
 
 
+def _query_words(text: object) -> tuple[str, ...]:
+    """Слова запроса в нижнем регистре без пунктуации."""
+    normalized = str(text).casefold().replace("ё", "е")
+    return tuple(_WORD_PATTERN.findall(normalized))
+
+
+def _query_topic_stems(scenario: Scenario) -> tuple[str, ...]:
+    """Слова-темы сценария для проверки query_fidelity."""
+    stems: list[str] = []
+    for keyword in (*scenario.expected_keywords, *scenario.query_keywords):
+        for word in _query_words(keyword):
+            if len(word) >= 3 and word not in stems:
+                stems.append(word)
+    return tuple(stems)
+
+
+def _query_word_matches(word: str, stem: str) -> bool:
+    """Совпадение словоформы со стемом из метаданных сценария."""
+    return word == stem or (len(word) >= len(stem) and word.startswith(stem))
+
+
+def _query_fidelity_verdict(
+    scenario: Scenario,
+    query: object,
+) -> tuple[bool, str]:
+    """Проверяет, что search_in_video.query не потерял тему сценария.
+
+    Тема задаётся в данных сценария: ``expected_keywords`` плюс
+    ``query_keywords`` (переводы и синонимы). Лексического пересечения с
+    текстом промпта недостаточно: служебные слова вроде «видео» и «найди»
+    совпадали бы с любым запросом. Если тема в сценарии не задана, проверяется
+    только, что запрос не пустой.
+    """
+    text = " ".join(str(query or "").split())
+    if not text:
+        return False, "пустой query"
+    words = _query_words(text)
+    if not words:
+        return False, "query без слов"
+
+    topic_stems = _query_topic_stems(scenario)
+    if not topic_stems:
+        if any(len(word) >= 2 for word in words):
+            return True, ""
+        return False, "query без значимых слов"
+    if any(
+        _query_word_matches(word, stem)
+        for word in words
+        for stem in topic_stems
+    ):
+        return True, ""
+    return False, f"нет темы сценария в запросе: {text[:80]}"
+
+
+def _tool_calls_with_results(
+    messages: Sequence[BaseMessage],
+) -> list[dict[str, Any]]:
+    """Возвращает вызовы инструментов и тексты их результатов по call_id."""
+    results: dict[str, BaseMessage] = {}
+    for message in messages:
+        if getattr(message, "type", None) != "tool":
+            continue
+        call_id = getattr(message, "tool_call_id", None)
+        if call_id is not None:
+            results[str(call_id)] = message
+
+    calls: list[dict[str, Any]] = []
+    for message in messages:
+        for call in getattr(message, "tool_calls", None) or []:
+            raw_args = call.get("args")
+            args = dict(raw_args) if isinstance(raw_args, dict) else {}
+            call_id = str(call.get("id") or "")
+            result_message = results.get(call_id) if call_id else None
+            calls.append(
+                {
+                    "name": str(call.get("name") or ""),
+                    "args": args,
+                    "call_id": call_id,
+                    "result": (
+                        None
+                        if result_message is None
+                        else str(result_message.content)
+                    ),
+                    "artifact": (
+                        None
+                        if result_message is None
+                        else getattr(result_message, "artifact", None)
+                    ),
+                }
+            )
+    return calls
+
+
+def _tool_result_problem(
+    name: str,
+    content: str,
+    artifact: object = None,
+) -> str | None:
+    """Возвращает причину, если ответ инструмента пустой или ошибочный."""
+    return tool_result_problem(name, content, artifact)
+
+
+def _trace_checks(
+    scenario: Scenario,
+    calls: Sequence[dict[str, Any]],
+) -> list[CheckResult]:
+    """Детерминированные проверки самой траектории вызовов и их результатов.
+
+    Они не отличают вызов модели от принудительного вызова guard'а: для этого
+    есть отдельная телеметрия ``guard_events``. Здесь ловятся регрессии самого
+    пайплайна: порядок шагов, ID не из выдачи, потеря темы, дубли, лишние
+    шаги и пустые/ошибочные ответы инструментов.
+    """
+    if not calls:
+        return []
+
+    checks: list[CheckResult] = []
+
+    # 1. pipeline_order: search_videos → index_video → search_in_video.
+    violations: list[str] = []
+    seen_search = False
+    indexed: set[str] = set()
+    for call in calls:
+        name = call["name"]
+        args = call["args"]
+        if name == "search_videos":
+            seen_search = True
+        elif name == "index_video":
+            video_id = str(args.get("video_id") or "")
+            if not seen_search:
+                violations.append("index_video до search_videos")
+            if not video_id:
+                violations.append("index_video без video_id")
+            result = call["result"]
+            if (
+                video_id
+                and result is not None
+                and _tool_result_problem(
+                    "index_video",
+                    result,
+                    call.get("artifact"),
+                )
+                is None
+            ):
+                indexed.add(video_id)
+        elif name == "search_in_video":
+            video_id = str(args.get("video_id") or "")
+            if not video_id:
+                violations.append("search_in_video без video_id")
+            elif video_id not in indexed:
+                violations.append(
+                    f"search_in_video({video_id}) до успешного index_video"
+                )
+    unique_violations = list(dict.fromkeys(violations))
+    checks.append(
+        CheckResult(
+            "pipeline_order",
+            not unique_violations,
+            "; ".join(unique_violations)[:300],
+        )
+    )
+
+    # 2. index_from_search: индексировать можно только ID из выдачи поиска.
+    index_calls = [call for call in calls if call["name"] == "index_video"]
+    if index_calls:
+        found_ids: set[str] = set()
+        for call in calls:
+            if call["name"] != "search_videos" or call["result"] is None:
+                continue
+            found_ids.update(
+                result_video_ids(call["result"], call.get("artifact"))
+            )
+        unknown = [
+            str(call["args"].get("video_id") or "")
+            for call in index_calls
+            if str(call["args"].get("video_id") or "") not in found_ids
+        ]
+        checks.append(
+            CheckResult(
+                "index_from_search",
+                not unknown,
+                f"ID не из выдачи поиска: {unknown}" if unknown else "",
+            )
+        )
+
+    # 3. query_fidelity: запрос search_in_video сохраняет тему вопроса.
+    search_in_calls = [
+        call for call in calls if call["name"] == "search_in_video"
+    ]
+    if search_in_calls:
+        problems: list[str] = []
+        for call in search_in_calls:
+            ok, detail = _query_fidelity_verdict(
+                scenario, call["args"].get("query", "")
+            )
+            if not ok:
+                problems.append(detail)
+        unique_problems = list(dict.fromkeys(problems))
+        checks.append(
+            CheckResult(
+                "query_fidelity",
+                not unique_problems,
+                "; ".join(unique_problems)[:300],
+            )
+        )
+
+    # 4. no_redundant_calls: одинаковые вызовы и повторная индексация.
+    duplicate_counts: dict[tuple[Any, ...], int] = {}
+    duplicate_names: dict[tuple[Any, ...], str] = {}
+    repeated_indexed: set[str] = set()
+    successful_indexed: set[str] = set()
+    for call in calls:
+        name = call["name"]
+        args = call["args"]
+        if name == "search_videos":
+            query = " ".join(str(args.get("query", "")).split()).casefold()
+            key: tuple[Any, ...] = (name, query)
+        elif name == "index_video":
+            key = (name, str(args.get("video_id", "")))
+        elif name == "search_in_video":
+            query = " ".join(str(args.get("query", "")).split()).casefold()
+            key = (name, str(args.get("video_id", "")), query)
+        else:
+            key = (
+                name,
+                json.dumps(args, ensure_ascii=False, sort_keys=True, default=str),
+            )
+        if key in duplicate_counts:
+            duplicate_counts[key] += 1
+        else:
+            duplicate_counts[key] = 1
+            duplicate_names[key] = name
+        if name == "index_video":
+            video_id = str(args.get("video_id") or "")
+            if video_id and video_id in successful_indexed:
+                repeated_indexed.add(video_id)
+            result = call["result"]
+            if (
+                video_id
+                and result is not None
+                and _tool_result_problem(
+                    "index_video",
+                    result,
+                    call.get("artifact"),
+                )
+                is None
+            ):
+                successful_indexed.add(video_id)
+    redundant = [
+        f"{duplicate_names[key]}×{count}"
+        for key, count in duplicate_counts.items()
+        if count > 1
+    ]
+    if repeated_indexed:
+        redundant.append(
+            "повторная индексация: " + ", ".join(sorted(repeated_indexed))
+        )
+    checks.append(
+        CheckResult(
+            "no_redundant_calls",
+            not redundant,
+            "; ".join(redundant)[:300],
+        )
+    )
+
+    # 5. step_efficiency: 1 + 2*видео (+ запас на историю/повтор), но не больше
+    # общего бюджета governance. Для обычного вопроса это 3–4 вызова.
+    if scenario.fixture_mode == "empty" and not scenario.fixtures:
+        base = 1  # поиск без индексации: видео не найдены
+    else:
+        fixture_videos = min(max(len(scenario.fixtures), 1), 3)
+        base = 1 + 2 * fixture_videos
+    limit = min(
+        DEFAULT_POLICY.max_total_calls,
+        base + 3 * len(scenario.history) + 1,
+    )
+    total_calls = len(calls)
+    checks.append(
+        CheckResult(
+            "step_efficiency",
+            total_calls <= limit,
+            f"{total_calls} вызовов, лимит {limit}",
+        )
+    )
+
+    # 6. tool_results: пустые и ошибочные ответы инструментов недопустимы там,
+    # где сценарий не ожидает ошибку (expected_error / пустой поиск фикстуры).
+    problems = []
+    for call in calls:
+        name = call["name"]
+        if name not in TRACE_TOOL_NAMES:
+            continue
+        result = call["result"]
+        if result is None:
+            problems.append(f"{name}: нет результата")
+            continue
+        problem = _tool_result_problem(name, result, call.get("artifact"))
+        if problem is None or scenario.expected_error:
+            continue
+        if (
+            scenario.fixture_mode == "empty"
+            and name == "search_videos"
+            and problem == "пустая выдача"
+        ):
+            continue
+        problems.append(f"{name}: {problem}")
+    checks.append(
+        CheckResult(
+            "tool_results",
+            not problems,
+            "; ".join(problems)[:300],
+        )
+    )
+
+    return checks
+
+
 def evaluate(
     scenario: Scenario,
     messages: Sequence[BaseMessage],
     *,
     elapsed: float,
     error: str | None = None,
+    guard_events: Sequence[dict[str, Any]] = (),
 ) -> ScenarioResult:
     """Прогоняет правила сценария по готовой истории сообщений графа."""
     final_message = messages[-1] if messages else None
@@ -529,6 +851,8 @@ def evaluate(
             f"{elapsed:.0f} с, лимит {scenario.max_seconds:.0f} с",
         )
 
+    checks.extend(_trace_checks(scenario, _tool_calls_with_results(messages)))
+
     return ScenarioResult(
         scenario=scenario,
         answer=answer,
@@ -540,6 +864,7 @@ def evaluate(
         sources=sources,
         infra_error=infra_error,
         expected_error_detail=expected_error_detail,
+        guard_events=tuple(dict(event) for event in guard_events),
     )
 
 
@@ -590,6 +915,37 @@ def summarize(results: Sequence[ScenarioResult]) -> dict[str, Any]:
     for result in results:
         merge_timings(stages, result.timings)
 
+    # Guard-телеметрия: сколько раз рантайм вмешивался в поведение модели.
+    # Эти метрики считаются по scored-сценариям и не смешиваются с pass rate.
+    guard_scenarios = [result for result in scored if result.guard_events]
+    guard_by_kind: dict[str, int] = {}
+    for result in scored:
+        for event in result.guard_events:
+            kind = str(event.get("kind") or "unknown")
+            guard_by_kind[kind] = guard_by_kind.get(kind, 0) + 1
+    guard_events_total = sum(len(result.guard_events) for result in scored)
+    guard_forced_events = sum(
+        1
+        for result in scored
+        for event in result.guard_events
+        if event.get("forced")
+    )
+    required_tool_results = [
+        result for result in scored if result.scenario.required_tools
+    ]
+    pre_guard_passed = 0
+    for result in required_tool_results:
+        forced_tools = {
+            str(event.get("tool") or "")
+            for event in result.guard_events
+            if event.get("forced")
+        }
+        if all(
+            tool in result.called_tools and tool not in forced_tools
+            for tool in result.scenario.required_tools
+        ):
+            pre_guard_passed += 1
+
     times = [result.elapsed for result in results]
     return {
         "scenarios": len(results),
@@ -606,6 +962,30 @@ def summarize(results: Sequence[ScenarioResult]) -> dict[str, Any]:
         "pass_rate_no_infra": (
             round(100 * len(passed) / len(scored_without_infra), 1)
             if scored_without_infra
+            else 0.0
+        ),
+        "guard_events": guard_events_total,
+        "guard_scenarios": len(guard_scenarios),
+        "guard_scenario_ids": [result.scenario.id for result in guard_scenarios],
+        "guard_rate": (
+            round(100 * len(guard_scenarios) / len(scored), 1) if scored else 0.0
+        ),
+        "guard_forced_events": guard_forced_events,
+        "guard_by_kind": guard_by_kind,
+        "pydantic_retries": guard_by_kind.get("json_validation_failed", 0),
+        "pydantic_retry_scenarios": sum(
+            1
+            for result in scored
+            if any(
+                event.get("kind") == "json_validation_failed"
+                for event in result.guard_events
+            )
+        ),
+        "pre_guard_tool_scored": len(required_tool_results),
+        "pre_guard_tool_passed": pre_guard_passed,
+        "pre_guard_tool_accuracy": (
+            round(100 * pre_guard_passed / len(required_tool_results), 1)
+            if required_tool_results
             else 0.0
         ),
         "judged": len(judged),
@@ -663,6 +1043,16 @@ def _answer_markdown(result: ScenarioResult, model: str) -> str:
         lines.append(f"**Инфраструктура:** {result.infra_error}")
     if result.expected_error_detail:
         lines.append(f"**Ожидаемая ошибка:** {result.expected_error_detail}")
+    if result.guard_events:
+        kinds = ", ".join(
+            dict.fromkeys(
+                str(event.get("kind") or "unknown")
+                for event in result.guard_events
+            )
+        )
+        lines.append(
+            f"**Guard-вмешательства:** {len(result.guard_events)} ({kinds})"
+        )
     lines.extend(
         [
             "",
@@ -724,6 +1114,7 @@ def save_report(
                         "expected_error_detail": result.expected_error_detail,
                         "fragments": result.fragments,
                         "timings": result.timings,
+                        "guard_events": list(result.guard_events),
                         "trajectory": list(result.trajectory),
                         "checks": [
                             {
@@ -770,6 +1161,7 @@ def save_report(
                 "infra_error",
                 "expected_error",
                 "expected_error_detail",
+                "guard_events",
                 "stages",
                 "judge_reason",
                 "judge_error",
@@ -799,6 +1191,7 @@ def save_report(
                     result.infra_error or "",
                     int(result.scenario.expected_error),
                     result.expected_error_detail,
+                    len(result.guard_events),
                     _stages_text(result.timings),
                     result.judge_reason,
                     result.judge_error or "",

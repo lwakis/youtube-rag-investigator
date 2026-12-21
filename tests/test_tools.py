@@ -1,5 +1,8 @@
 """Тесты eval-фикстур в инструментах: без сети, LLM и Chroma."""
 
+import sys
+from types import SimpleNamespace
+
 from youtube_rag.rag import tools
 
 
@@ -22,6 +25,10 @@ class FakeStore:
 
     def add_texts(self, texts, metadatas, ids):
         self.added.append((texts, metadatas, ids))
+        self.existing = True
+
+    def similarity_search(self, query, k, filter):
+        return []
 
 
 def test_fixture_replaces_youtube_search():
@@ -74,6 +81,104 @@ def test_fixture_reindex_deletes_stale_chunks(monkeypatch):
 
     assert "Успех" in result
     assert store.deleted
+
+
+def test_fixture_tools_return_structured_artifacts(monkeypatch):
+    store = FakeStore()
+    monkeypatch.setattr(tools, "get_vectorstore", lambda: store)
+    tools.set_fixtures(
+        [
+            {
+                "video_id": VIDEO_ID,
+                "title": "Kubernetes",
+                "transcript": "Kubernetes " * 100,
+            }
+        ],
+        mode="ok",
+    )
+    try:
+        found_text, found = tools.search_videos.func("Kubernetes")
+        indexed_text, indexed = tools.index_video.func(VIDEO_ID)
+        empty_text, empty = tools.search_in_video.func(VIDEO_ID, "Kubernetes")
+    finally:
+        tools.clear_fixture()
+
+    assert "Kubernetes" in found_text
+    assert found == {"status": "ok", "video_ids": [VIDEO_ID]}
+    assert "Успех" in indexed_text
+    assert indexed == {"status": "ok", "video_id": VIDEO_ID}
+    assert "не найдено информации" in empty_text
+    assert empty == {"status": "empty", "video_id": VIDEO_ID}
+
+
+def test_fixture_tools_return_empty_error_and_unavailable_artifacts(monkeypatch):
+    def fail_store():
+        raise AssertionError("не должны открывать Chroma")
+
+    monkeypatch.setattr(tools, "get_vectorstore", fail_store)
+
+    tools.set_fixtures([], mode="empty")
+    try:
+        _, empty = tools.search_videos.func("zzz")
+    finally:
+        tools.clear_fixture()
+    assert empty == {"status": "empty", "video_ids": []}
+
+    tools.set_fixtures(
+        [
+            {"video_id": VIDEO_ID, "mode": "error", "error": "429"},
+            {"video_id": "evalUnav001", "mode": "unavailable"},
+        ],
+        mode="ok",
+    )
+    try:
+        _, error = tools.index_video.func(VIDEO_ID)
+        _, unavailable = tools.index_video.func("evalUnav001")
+        _, unknown = tools.index_video.func("evalOther01")
+    finally:
+        tools.clear_fixture()
+
+    assert error == {"status": "error", "video_id": VIDEO_ID}
+    assert unavailable == {"status": "unavailable", "video_id": "evalUnav001"}
+    assert unknown == {"status": "unavailable", "video_id": "evalOther01"}
+
+
+def test_search_in_video_not_indexed_artifact(monkeypatch):
+    store = FakeStore(existing=False)
+    monkeypatch.setattr(tools, "get_vectorstore", lambda: store)
+    tools.clear_fixture()
+
+    text, artifact = tools.search_in_video.func(VIDEO_ID, "Docker")
+
+    assert "не проиндексировано" in text
+    assert artifact == {"status": "not_indexed", "video_id": VIDEO_ID}
+
+
+def test_search_videos_real_error_returns_error_artifact(monkeypatch):
+    class BrokenYDL:
+        def __init__(self, options):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, *args, **kwargs):
+            raise RuntimeError("YouTube 429")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "yt_dlp",
+        SimpleNamespace(YoutubeDL=BrokenYDL),
+    )
+    tools.clear_fixture()
+
+    text, artifact = tools.search_videos.func("Docker")
+
+    assert "Ошибка при поиске" in text
+    assert artifact == {"status": "error", "video_ids": []}
 
 
 def test_fixture_empty_search_returns_nothing():

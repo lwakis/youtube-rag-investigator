@@ -654,6 +654,18 @@ def read_report(run: ModelRun) -> None:
             for check in item.get("checks", [])
             if not check.get("passed")
         ]
+        guard_events = [
+            event
+            for event in item.get("guard_events", [])
+            if isinstance(event, dict)
+        ]
+        guard_kinds = list(
+            dict.fromkeys(
+                str(event.get("kind") or "")
+                for event in guard_events
+                if event.get("kind")
+            )
+        )
         scenarios.append(
             {
                 "id": item.get("id", ""),
@@ -666,6 +678,8 @@ def read_report(run: ModelRun) -> None:
                 "expected_error_detail": item.get("expected_error_detail") or "",
                 "elapsed_sec": item.get("elapsed_sec"),
                 "failed_checks": failed,
+                "guard_events": len(guard_events),
+                "guard_kinds": ", ".join(guard_kinds),
             }
         )
     run.scenarios = scenarios
@@ -714,6 +728,14 @@ def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
                 "rule_scored_no_infra": summary.get("scored_no_infra"),
                 "infra_failures": summary.get("infra_failures"),
                 "model_failures": summary.get("model_failures"),
+                "guard_events": summary.get("guard_events"),
+                "guard_scenarios": summary.get("guard_scenarios"),
+                "guard_rate": summary.get("guard_rate"),
+                "guard_forced_events": summary.get("guard_forced_events"),
+                "pydantic_retries": summary.get("pydantic_retries"),
+                "pre_guard_tool_accuracy": summary.get("pre_guard_tool_accuracy"),
+                "pre_guard_tool_passed": summary.get("pre_guard_tool_passed"),
+                "pre_guard_tool_scored": summary.get("pre_guard_tool_scored"),
                 "stage_llm_sec": stages.get("llm", {}).get("seconds"),
                 "stage_search_sec": stages.get("search_videos", {}).get("seconds"),
                 "stage_index_sec": stages.get("index_video", {}).get("seconds"),
@@ -770,6 +792,8 @@ def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
                     "judge_score": item["judge_score"],
                     "infra_error": item.get("infra_error"),
                     "failed_checks": "; ".join(item["failed_checks"]),
+                    "guard_events": item.get("guard_events", 0),
+                    "guard_kinds": item.get("guard_kinds", ""),
                 }
             )
 
@@ -810,6 +834,8 @@ def write_comparison(runs: Sequence[ModelRun], outdir: Path) -> dict[str, Path]:
                 "judge_score",
                 "infra_error",
                 "failed_checks",
+                "guard_events",
+                "guard_kinds",
             ],
         )
         writer.writeheader()
@@ -849,6 +875,14 @@ def print_summary(runs: Sequence[ModelRun], paths: dict[str, Path]) -> None:
         failed = _failed_scenarios(run)
         if failed:
             print(f"   не PASS: {', '.join(failed)}")
+        if summary.get("guard_events"):
+            print(
+                f"   guard: {summary['guard_events']} в "
+                f"{summary.get('guard_scenarios', 0)} сц. "
+                f"({summary.get('guard_rate', 0)}%), "
+                f"required_tools без guard: "
+                f"{summary.get('pre_guard_tool_accuracy', 0)}%"
+            )
 
     by_id: dict[str, dict[str, str]] = {}
     for run in runs:

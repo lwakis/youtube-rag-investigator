@@ -34,6 +34,7 @@ os.environ.setdefault("CHECKPOINT_DB", str(PROJECT_ROOT / "eval_memory.db"))
 from langchain_core.messages import BaseMessage, HumanMessage  # noqa: E402
 
 from youtube_rag.agent.llm import make_llm  # noqa: E402
+from youtube_rag.agent.telemetry import collect_guard_events  # noqa: E402
 from youtube_rag.config import CHROMA_DIR, JUDGE_MODEL, LLM_MODEL  # noqa: E402
 from youtube_rag.evaluation import (  # noqa: E402
     DEFAULT_RESULTS_DIR,
@@ -203,26 +204,28 @@ def run_scenario(
     state = None
     error: str | None = None
     try:
-        try:
-            if offline:
-                fixture_active = activate_fixture(scenario)
-            # history нужен для follow-up: все реплики идут в одну ветку диалога.
-            with redirect_stdout(log):
-                for turn in (*scenario.history, scenario.prompt):
-                    state = app.invoke(
-                        {"messages": [HumanMessage(content=turn)]},
-                        config,
-                    )
-            messages = state.get("messages", []) if state else []
-        except Exception as exc:  # harness должен продолжить остальные сценарии
-            messages = []
-            error = f"{type(exc).__name__}: {exc}"
+        with collect_guard_events() as guard_events:
+            try:
+                if offline:
+                    fixture_active = activate_fixture(scenario)
+                # history нужен для follow-up: все реплики идут в одну ветку диалога.
+                with redirect_stdout(log):
+                    for turn in (*scenario.history, scenario.prompt):
+                        state = app.invoke(
+                            {"messages": [HumanMessage(content=turn)]},
+                            config,
+                        )
+                messages = state.get("messages", []) if state else []
+            except Exception as exc:  # harness должен продолжить остальные сценарии
+                messages = []
+                error = f"{type(exc).__name__}: {exc}"
 
         result = evaluate(
             scenario,
             messages,
             elapsed=time.perf_counter() - started,
             error=error,
+            guard_events=guard_events,
         )
         result.timings = timing_snapshot()
         result.fragments = collect_fragments(messages)
@@ -277,6 +280,14 @@ def print_result(result: ScenarioResult) -> None:
         print(f"   ошибка: {result.error}")
     if result.expected_error_detail:
         print(f"   ожидаемая ошибка фикстуры: {result.expected_error_detail}")
+    if result.guard_events:
+        kinds = ", ".join(
+            dict.fromkeys(
+                str(event.get("kind") or "unknown")
+                for event in result.guard_events
+            )
+        )
+        print(f"   🛡 guard: {len(result.guard_events)} — {kinds}")
     if result.failed_checks:
         print(f"   провалено: {', '.join(result.failed_checks)}")
     if result.judge_error:
@@ -405,6 +416,33 @@ def main() -> int:
         )
     else:
         print("🧪 Инфраструктурных провалов нет")
+    if summary["guard_events"]:
+        print(
+            f"🛡 Guard-вмешательств: {summary['guard_events']} "
+            f"в {summary['guard_scenarios']} сценариях "
+            f"({summary['guard_rate']}%), принудительных: "
+            f"{summary['guard_forced_events']}"
+        )
+        kinds = ", ".join(
+            f"{kind}={count}"
+            for kind, count in sorted(summary["guard_by_kind"].items())
+        )
+        if kinds:
+            print(f"   по типам: {kinds}")
+    else:
+        print("🛡 Guard-вмешательств нет")
+    if summary["pre_guard_tool_scored"]:
+        print(
+            f"🤖 Required tools без вмешательства guard: "
+            f"{summary['pre_guard_tool_accuracy']}% "
+            f"({summary['pre_guard_tool_passed']}/{summary['pre_guard_tool_scored']})"
+        )
+    if summary["pydantic_retries"]:
+        print(
+            f"🧾 Повторных вызовов после ошибки JSON: "
+            f"{summary['pydantic_retries']} "
+            f"в {summary['pydantic_retry_scenarios']} сценариях"
+        )
     if not args.judge:
         print("⚖️ Judge: отключён, метрика не считается")
     else:

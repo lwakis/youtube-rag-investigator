@@ -170,6 +170,33 @@ def test_run_scenario_collects_stage_timings_and_fragments():
     assert "Docker." in result.fragments
 
 
+def test_run_scenario_collects_guard_events():
+    from youtube_rag.agent.telemetry import record_guard_event
+
+    class GuardApp(FakeApp):
+        def invoke(self, payload, config):
+            record_guard_event(
+                "forced_search",
+                tool="search_videos",
+                detail="search_videos отсутствовал",
+                forced=True,
+            )
+            return super().invoke(payload, config)
+
+    scenario = Scenario(id="scen_g", type="normal", prompt="вопрос", min_chars=5)
+
+    result, _, _ = run_eval.run_scenario(GuardApp(make_messages()), scenario)
+
+    assert result.guard_events == (
+        {
+            "kind": "forced_search",
+            "tool": "search_videos",
+            "detail": "search_videos отсутствовал",
+            "forced": True,
+        },
+    )
+
+
 def test_run_scenario_activates_and_clears_fixture(tmp_path):
     from youtube_rag.rag import tools
 

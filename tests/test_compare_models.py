@@ -297,6 +297,72 @@ def test_read_report_reads_summary_and_failed_checks(tmp_path):
     assert compare_models._failed_scenarios(run) == ["scen_02=FAIL(infra)"]
 
 
+def test_read_report_keeps_guard_events_in_comparison(tmp_path):
+    report_dir = tmp_path / "run"
+    report_dir.mkdir()
+    (report_dir / "summary.json").write_text(
+        json.dumps(
+            {
+                "pass_rate": 100.0,
+                "passed": 1,
+                "scored": 1,
+                "guard_events": 2,
+                "guard_scenarios": 1,
+                "guard_rate": 100.0,
+                "pre_guard_tool_accuracy": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (report_dir / "results.json").write_text(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "id": "scen_01",
+                        "type": "normal",
+                        "status": "PASS",
+                        "quality": "PASS",
+                        "judge_score": None,
+                        "checks": [],
+                        "guard_events": [
+                            {
+                                "kind": "forced_search",
+                                "tool": "search_videos",
+                                "detail": "",
+                                "forced": True,
+                            },
+                            {
+                                "kind": "sources_filtered",
+                                "tool": "",
+                                "detail": "",
+                                "forced": False,
+                            },
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    run = ModelRun(
+        entry=ResolvedModel("qwen3-4b", "qwen/qwen3-4b"),
+        outdir=report_dir,
+    )
+
+    compare_models.read_report(run)
+    paths = write_comparison([run], tmp_path / "out")
+
+    assert run.scenarios[0]["guard_events"] == 2
+    assert run.scenarios[0]["guard_kinds"] == "forced_search, sources_filtered"
+    row = json.loads(paths["json"].read_text(encoding="utf-8"))["rows"][0]
+    assert row["guard_events"] == 2
+    assert row["guard_rate"] == 100.0
+    assert row["pre_guard_tool_accuracy"] == 0.0
+    assert "guard_events" in paths["csv"].read_text(encoding="utf-8-sig")
+    assert "guard_kinds" in paths["scenarios"].read_text(encoding="utf-8-sig")
+
+
 def test_read_report_marks_missing_files(tmp_path):
     run = ModelRun(
         entry=ResolvedModel("qwen3-4b", "qwen/qwen3-4b"),
